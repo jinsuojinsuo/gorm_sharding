@@ -42,6 +42,26 @@ func TestGroupCreateValuesKeepsGormEmptySlice(t *testing.T) {
 	}
 }
 
+// TestGroupCreateValuesUsesCurrentTimeForZeroShardingKey 验证零值分表时间兼容 GORM 自动时间语义。
+func TestGroupCreateValuesUsesCurrentTimeForZeroShardingKey(t *testing.T) {
+	now := time.Date(2026, 9, 5, 13, 41, 6, 0, time.Local)
+	value := revisionDistinctUser{}
+	db := &gorm.DB{Config: &gorm.Config{NowFunc: func() time.Time { return now }}, Statement: &gorm.Statement{
+		Dest:         &value,
+		ReflectValue: reflect.ValueOf(&value).Elem(),
+	}}
+	groups, err := New().groupCreateValues(db, ShardingConfig{ShardingKey: "CreatedAt", Strategy: DayStrategy, Location: time.Local})
+	if err != nil {
+		t.Fatalf("groupCreateValues zero sharding key: %v", err)
+	}
+	if !value.CreatedAt.Equal(now) {
+		t.Fatalf("CreatedAt = %v, want %v", value.CreatedAt, now)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("group count = %d, want 1", len(groups))
+	}
+}
+
 // TestGroupCreateValuesSupportsArray 验证数组 Create 分组使用临时切片，不会调用 reflect.MakeSlice 创建数组。
 func TestGroupCreateValuesSupportsArray(t *testing.T) {
 	first := time.Date(2026, 8, 2, 10, 0, 0, 0, time.Local)

@@ -19,6 +19,10 @@ type createValueGroup struct {
 
 // groupCreateValues 按分表字段把 Create 的单条或批量数据分组到目标真实表。
 func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]createValueGroup, error) {
+	now := time.Now()
+	if db.Config != nil && db.Config.NowFunc != nil {
+		now = db.NowFunc()
+	}
 	value := db.Statement.ReflectValue
 	if !value.IsValid() {
 		value = reflect.ValueOf(db.Statement.Dest)
@@ -32,7 +36,7 @@ func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]
 		if !value.CanAddr() {
 			return nil, gorm.ErrInvalidValue
 		}
-		t, ok := normalizeModelShardingTime(value, db.Statement.Schema, cfg)
+		t, ok := normalizeModelShardingTime(value, db.Statement.Schema, cfg, now)
 		if !ok {
 			return nil, fmt.Errorf("gorm_sharding: sharding key %s must be time.Time", cfg.ShardingKey)
 		}
@@ -52,7 +56,7 @@ func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]
 	groups := make(map[string]createValueGroup)
 	for i := 0; i < value.Len(); i++ {
 		elem := value.Index(i)
-		t, ok := normalizeModelShardingTime(elem, db.Statement.Schema, cfg)
+		t, ok := normalizeModelShardingTime(elem, db.Statement.Schema, cfg, now)
 		if !ok {
 			return nil, fmt.Errorf("gorm_sharding: sharding key %s must be time.Time", cfg.ShardingKey)
 		}
@@ -71,7 +75,7 @@ func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]
 }
 
 // normalizeModelShardingTime 将待插入实体的分表字段转换为固定分表时区，并返回转换后的值。
-func normalizeModelShardingTime(value reflect.Value, schema *schema.Schema, cfg ShardingConfig) (time.Time, bool) {
+func normalizeModelShardingTime(value reflect.Value, schema *schema.Schema, cfg ShardingConfig, now time.Time) (time.Time, bool) {
 	for value.Kind() == reflect.Ptr {
 		if value.IsNil() {
 			return time.Time{}, false
@@ -92,8 +96,11 @@ func normalizeModelShardingTime(value reflect.Value, schema *schema.Schema, cfg 
 		return time.Time{}, false
 	}
 	at, ok := field.Interface().(time.Time)
-	if !ok || at.IsZero() {
+	if !ok {
 		return time.Time{}, false
+	}
+	if at.IsZero() {
+		at = now
 	}
 	at = at.In(effectiveShardingLocation(cfg.Location))
 	if field.CanSet() {

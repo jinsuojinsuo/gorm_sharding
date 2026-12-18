@@ -229,13 +229,15 @@ func (m *tableManager) tables(db *gorm.DB, cfg ShardingConfig, now time.Time) []
 
 	tables, err := m.existingTables(db, cfg, now)
 	if err == nil {
-		m.tableLists.Store(cacheKey, cloneStrings(tables))
+		// 只缓存完整窗口：缺失周期可能被其他进程新建，不能长期缓存“不存在”。
+		if len(tables) == len(recentTableCandidates(cfg, now)) {
+			m.tableLists.Store(cacheKey, cloneStrings(tables))
+		}
 		return tables
 	}
 
 	// information_schema 不可用时退化为最近 N 个时间周期的候选表名。
 	out := recentTableCandidates(cfg, now)
-	m.tableLists.Store(cacheKey, cloneStrings(out))
 	return out
 }
 

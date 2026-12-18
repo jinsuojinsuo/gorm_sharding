@@ -211,15 +211,21 @@ func hasGroupBy(db *gorm.DB) bool {
 	return ok
 }
 
-// containsAggregate 检查 SQL 选择表达式是否包含本插件支持的常用聚合函数。
+// containsAggregate 从 AST 识别聚合，不能因函数拼写或种类不同而错误下推 LIMIT。
 func containsAggregate(sql string) bool {
-	lower := strings.ToLower(sql)
-	for _, name := range []string{"count(", "sum(", "min(", "max(", "avg("} {
-		if strings.Contains(lower, name) {
-			return true
-		}
+	statement, err := sqlparser.NewTestParser().Parse("SELECT " + sql)
+	if err != nil {
+		return false
 	}
-	return false
+	found := false
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		if _, ok := node.(sqlparser.AggrFunc); ok {
+			found = true
+			return false, nil
+		}
+		return true, nil
+	}, statement)
+	return found
 }
 
 // sqlLimit 构造无 Offset 的 SQL LIMIT 节点。

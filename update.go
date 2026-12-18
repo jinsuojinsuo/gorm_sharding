@@ -5,6 +5,7 @@ import (
 	"reflect"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/callbacks"
 )
 
 // groupUpdateValues 按分表字段把批量 Updates 的模型实体分组到对应真实分表。
@@ -45,10 +46,27 @@ func (p *Plugin) groupUpdateValues(db *gorm.DB, cfg ShardingConfig) (groups map[
 }
 
 // updateShardValues 更新一个真实分表中的一组实体，并保留调用方已有的 WHERE、Select、Omit 等状态。
-func (p *Plugin) updateShardValues(db *gorm.DB, table string, values interface{}) *gorm.DB {
+func (p *Plugin) updateShardValues(db *gorm.DB, table string, values interface{}, updates interface{}) *gorm.DB {
 	tx := db.Session(&gorm.Session{NewDB: true, SkipHooks: true}).Table(db.Statement.Table)
 	copyWriteState(tx, db)
 	setStatementTable(tx, table)
 	tx = tx.Set(skipKey, true)
-	return tx.Model(values).Updates(db.Statement.Dest)
+	return tx.Model(values).Updates(updates)
+}
+
+// splitUpdateValues 先由 GORM 计算赋值，内部跳过业务 Hook 时仍保留自动更新时间。
+func splitUpdateValues(db *gorm.DB) (interface{}, error) {
+	if _, exists := db.Statement.Clauses["SET"]; exists {
+		return db.Statement.Dest, nil
+	}
+	prepared := db.Session(&gorm.Session{Initialized: true})
+	assignments := callbacks.ConvertToAssignments(prepared.Statement)
+	if prepared.Error != nil {
+		return nil, fmt.Errorf("gorm_sharding: prepare shard update values err:%w", prepared.Error)
+	}
+	updates := make(map[string]interface{}, len(assignments))
+	for _, assignment := range assignments {
+		updates[assignment.Column.Name] = assignment.Value
+	}
+	return updates, nil
 }

@@ -41,6 +41,23 @@ func tablesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key string) 
 	if err := normalizeShardingExprs(exprs, cfg, key); err != nil {
 		return nil, false, err
 	}
+	if branches, hasOr := splitWhereOrBranches(exprs, true); hasOr {
+		var tables []string
+		seen := make(map[string]bool)
+		for _, branch := range branches {
+			targets, routed, err := tablesFromExprs(branch, cfg, key)
+			if err != nil || !routed {
+				return nil, false, err
+			}
+			for _, table := range targets {
+				if !seen[table] {
+					tables = append(tables, table)
+					seen[table] = true
+				}
+			}
+		}
+		return tables, true, nil
+	}
 	likeBounds, hasLike, err := likeRangeBoundsFromExprs(exprs, cfg, key)
 	if err != nil {
 		return nil, false, err
@@ -59,6 +76,39 @@ func tablesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key string) 
 	// 所有分表字段条件已在预处理阶段完成校验。此处无法得出精确有限范围时，
 	// 交给调用方扫描最近周期；该降级行为由 MaxScanTables 限制并在文档中明确说明。
 	return nil, false, nil
+}
+
+// splitWhereOrBranches 按 GORM 的 OR 连接符划分 AND 分支，保留 SQL 的 AND 优先级。
+func splitWhereOrBranches(exprs []clause.Expression, topLevel bool) ([][]clause.Expression, bool) {
+	ordered := append([]clause.Expression(nil), exprs...)
+	if topLevel {
+		// GORM 的 WHERE 构建会把开头的单元素 OrConditions 移到首个普通条件之后。
+		for index, expr := range ordered {
+			condition, isOr := expr.(clause.OrConditions)
+			if !isOr || len(condition.Exprs) != 1 {
+				ordered[0], ordered[index] = ordered[index], ordered[0]
+				break
+			}
+		}
+	}
+	var branches [][]clause.Expression
+	var current []clause.Expression
+	hasOr := false
+	for index, expr := range ordered {
+		if condition, ok := expr.(clause.OrConditions); ok && len(condition.Exprs) == 1 {
+			hasOr = true
+			if index > 0 {
+				branches = append(branches, current)
+				current = nil
+			}
+			expr = condition.Exprs[0]
+		}
+		current = append(current, expr)
+	}
+	if !hasOr {
+		return nil, false
+	}
+	return append(branches, current), true
 }
 
 // tablesForShardingConditions 按 AND 语义合并精确时间、显式范围和 LIKE 前缀范围。
@@ -130,6 +180,20 @@ func normalizeShardingExprs(exprs []clause.Expression, cfg ShardingConfig, key s
 			}
 			expr.Value = value
 			exprs[index] = expr
+		case clause.Neq:
+			if columnMatches(expr.Column, key) {
+				return fmt.Errorf("gorm_sharding: unsupported sharding time expression")
+			}
+		case clause.Like:
+			if columnMatches(expr.Column, key) {
+				pattern, ok := expr.Value.(string)
+				if !ok {
+					return fmt.Errorf("gorm_sharding: unsupported sharding time LIKE pattern")
+				}
+				if _, _, err := parseShardingLikePrefix(pattern, cfg.Location); err != nil {
+					return fmt.Errorf("gorm_sharding: invalid sharding time LIKE pattern err:%w", err)
+				}
+			}
 		case clause.IN:
 			if !columnMatches(expr.Column, key) {
 				continue
@@ -258,6 +322,12 @@ func normalizeVitessShardingExpr(expr sqlparser.Expr, vars []interface{}, cfg Sh
 
 // likeRangeBoundsFromExprs 识别 created_at LIKE ? 的连续日期前缀并转换为半开时间范围。
 func likeRangeBoundsFromExprs(exprs []clause.Expression, cfg ShardingConfig, key string) (timeRangeBounds, bool, error) {
+	if branches, hasOr := splitWhereOrBranches(exprs, false); hasOr {
+		if len(branches) != 1 {
+			return timeRangeBounds{}, false, nil
+		}
+		exprs = branches[0]
+	}
 	var bounds timeRangeBounds
 	found := false
 	for _, expression := range exprs {
@@ -282,6 +352,19 @@ func likeRangeBoundsFromExprs(exprs []clause.Expression, cfg ShardingConfig, key
 // OR 和 NOT 分支无法安全缩窄到单一 LIKE 范围，因此交给调用方按最近周期扫描。
 func likeRangeBoundsFromExpression(expr clause.Expression, cfg ShardingConfig, key string) (timeRangeBounds, bool, error) {
 	switch condition := expr.(type) {
+	case clause.Like:
+		if !columnMatches(condition.Column, key) {
+			return timeRangeBounds{}, false, nil
+		}
+		pattern, ok := condition.Value.(string)
+		if !ok {
+			return timeRangeBounds{}, false, fmt.Errorf("gorm_sharding: unsupported sharding time LIKE pattern")
+		}
+		start, end, err := parseShardingLikePrefix(pattern, cfg.Location)
+		if err != nil {
+			return timeRangeBounds{}, false, fmt.Errorf("gorm_sharding: invalid sharding time LIKE pattern err:%w", err)
+		}
+		return timeRangeBounds{start: start, end: end, endExclusive: true}, true, nil
 	case clause.Expr:
 		parsed, ok := parseConditionSQL(condition.SQL)
 		if !ok {
@@ -299,35 +382,20 @@ func timeFromReflect(v reflect.Value, s *schema.Schema, key string) (time.Time, 
 	if !v.IsValid() || s == nil {
 		return time.Time{}, false
 	}
-	fieldValue := func(value reflect.Value) (time.Time, bool) {
-		for value.Kind() == reflect.Ptr {
-			if value.IsNil() {
-				return time.Time{}, false
-			}
-			value = value.Elem()
-		}
-		if value.Kind() != reflect.Struct {
+	for v.Kind() == reflect.Ptr {
+		if v.IsNil() {
 			return time.Time{}, false
 		}
-		fieldName := key
-		if f := s.LookUpField(key); f != nil {
-			fieldName = f.Name
-		}
-		f := value.FieldByName(fieldName)
-		if !f.IsValid() {
-			return time.Time{}, false
-		}
-		t, ok := f.Interface().(time.Time)
-		return t, ok && !t.IsZero()
+		v = v.Elem()
 	}
 
 	if v.Kind() == reflect.Slice || v.Kind() == reflect.Array {
 		if v.Len() == 0 {
 			return time.Time{}, false
 		}
-		return fieldValue(elemAt(v, 0))
+		return valueTime(elemAt(v, 0), s, key)
 	}
-	return fieldValue(v)
+	return valueTime(v, s, key)
 }
 
 // timeFromExprs 从 GORM where 表达式中提取精确时间条件。
@@ -355,6 +423,17 @@ func timeFromExprs(exprs []clause.Expression, key string) (time.Time, bool) {
 
 // timeValuesFromExprs 从 GORM where 表达式中提取精确时间值，支持 Eq、IN 和 OR 等值条件。
 func timeValuesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key string) ([]time.Time, bool, error) {
+	if branches, hasOr := splitWhereOrBranches(exprs, false); hasOr {
+		var values []time.Time
+		for _, branch := range branches {
+			part, matched, err := timeValuesFromExprs(branch, cfg, key)
+			if err != nil || !matched {
+				return nil, false, err
+			}
+			values = append(values, part...)
+		}
+		return values, true, nil
+	}
 	var out []time.Time
 	found := false
 	for index, expr := range exprs {
@@ -397,7 +476,6 @@ func timeValuesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key stri
 				return nil, false, err
 			}
 			if ok {
-				e.Exprs = e.Exprs
 				exprs[index] = e
 				values, matched = parsedValues, true
 			}
@@ -406,7 +484,6 @@ func timeValuesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key stri
 			if err != nil || !ok {
 				return nil, false, err
 			}
-			e.Exprs = e.Exprs
 			exprs[index] = e
 			values, matched = parsedValues, true
 		}
@@ -493,6 +570,12 @@ func timeRangeBoundsFromExprs(exprs []clause.Expression, cfg ShardingConfig, key
 // collectRangeBounds 收集表达式列表中的范围片段，并按 AND 语义取交集。
 // 返回值允许只包含上界或下界，供调用方继续与其他 Where 表达式合并。
 func collectRangeBounds(exprs []clause.Expression, cfg ShardingConfig, key string) (timeRangeBounds, bool, error) {
+	if branches, hasOr := splitWhereOrBranches(exprs, false); hasOr {
+		if len(branches) != 1 {
+			return timeRangeBounds{}, false, nil
+		}
+		exprs = branches[0]
+	}
 	var bounds timeRangeBounds
 	found := false
 	for index, expr := range exprs {
@@ -834,7 +917,7 @@ func timeRangeBoundsFromVitessExpr(expr sqlparser.Expr, vars []interface{}, cfg 
 // vitessColumnMatches 判断 Vitess AST 中的列是否等于分表字段。
 func vitessColumnMatches(expr sqlparser.Expr, key string) bool {
 	column, ok := expr.(*sqlparser.ColName)
-	return ok && normalizeColumnName(column.Name.String()) == normalizeColumnName(key)
+	return ok && scopedColumnMatches(column.Name.String(), column.Qualifier.Name.String(), key)
 }
 
 // likeRangeBoundsFromVitessExpr 提取分表字段 LIKE 连续日期前缀。
@@ -1026,8 +1109,13 @@ func isUnsupportedVitessValue(expr sqlparser.Expr) bool {
 func vitessExprReferencesColumn(expr sqlparser.Expr, key string) bool {
 	found := false
 	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		switch node.(type) {
+		case *sqlparser.Subquery, *sqlparser.DerivedTable:
+			// 子查询拥有自己的字段作用域，同名列不等于当前模型的分表字段。
+			return false, nil
+		}
 		column, ok := node.(*sqlparser.ColName)
-		if ok && normalizeColumnName(column.Name.String()) == normalizeColumnName(key) {
+		if ok && vitessColumnMatches(column, key) {
 			found = true
 			return false, nil
 		}
@@ -1047,11 +1135,36 @@ func sqlMentionsColumn(sql, key string) bool {
 func columnMatches(column interface{}, key string) bool {
 	switch c := column.(type) {
 	case clause.Column:
-		return normalizeColumnName(c.Name) == normalizeColumnName(key)
+		table := c.Table
+		if table == "" {
+			table = columnQualifier(c.Name)
+		}
+		return scopedColumnMatches(c.Name, table, key)
 	case string:
-		return normalizeColumnName(c) == normalizeColumnName(key)
+		return scopedColumnMatches(c, columnQualifier(c), key)
 	}
 	return false
+}
+
+// scopedColumnMatches 允许未限定列和当前表别名，不把其他表的同名列当作分表字段。
+func scopedColumnMatches(name, table, key string) bool {
+	if normalizeColumnName(name) != normalizeColumnName(key) {
+		return false
+	}
+	owner := columnQualifier(key)
+	return owner == "" || table == "" || table == owner || table == clause.CurrentTable
+}
+
+func columnQualifier(column string) string {
+	index := strings.LastIndex(column, ".")
+	if index < 0 {
+		return ""
+	}
+	owner := strings.TrimSpace(column[:index])
+	if strings.HasPrefix(owner, "`") && strings.HasSuffix(owner, "`") {
+		return strings.ReplaceAll(owner[1:len(owner)-1], "``", "`")
+	}
+	return normalizeColumnName(owner)
 }
 
 // asTime 判断输入值是否是非零 time.Time。

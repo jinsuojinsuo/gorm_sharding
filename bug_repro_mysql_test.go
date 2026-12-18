@@ -25,6 +25,19 @@ type bugLiveUser struct {
 // openBugLiveDB 为每个用例使用独立表前缀，只清理该前缀下由用例创建的真实表。
 func openBugLiveDB(t *testing.T, scan, retain int) (*gorm.DB, *gorm.DB, string) {
 	t.Helper()
+	return openBugLiveModelDB(t, scan, retain, &bugLiveUser{})
+}
+
+func openBugLiveModelDB(t *testing.T, scan, retain int, model interface{}) (*gorm.DB, *gorm.DB, string) {
+	t.Helper()
+	return openBugLiveConfiguredDB(t, model, sharding.ShardingConfig{
+		ShardingKey: "created_at", Strategy: sharding.DayStrategy, Location: time.UTC,
+		MaxScanTables: scan, MaxRetainTables: retain, AutoCreateTable: true,
+	})
+}
+
+func openBugLiveConfiguredDB(t *testing.T, model interface{}, cfg sharding.ShardingConfig) (*gorm.DB, *gorm.DB, string) {
+	t.Helper()
 	dsn := os.Getenv("GORM_SHARDING_TEST_DSN")
 	if dsn == "" {
 		t.Skip("真实 MySQL 回归需要设置 GORM_SHARDING_TEST_DSN")
@@ -63,12 +76,14 @@ func openBugLiveDB(t *testing.T, scan, retain int) (*gorm.DB, *gorm.DB, string) 
 	if err != nil {
 		t.Fatalf("初始化分表连接失败: %v", err)
 	}
-	logical := naming.TableName("bugLiveUser")
+	statement := &gorm.Statement{DB: db}
+	if err := statement.Parse(model); err != nil {
+		t.Fatalf("解析测试模型失败: %v", err)
+	}
+	logical := statement.Schema.Table
 	plugin := sharding.New()
-	if err := plugin.Register(sharding.ShardingConfig{
-		TablePrefix: logical, ShardingKey: "created_at", Strategy: sharding.DayStrategy,
-		Location: time.UTC, MaxScanTables: scan, MaxRetainTables: retain, AutoCreateTable: true,
-	}); err != nil {
+	cfg.TablePrefix = logical
+	if err := plugin.Register(cfg); err != nil {
 		t.Fatalf("注册插件失败: %v", err)
 	}
 	if err := db.Use(plugin); err != nil {

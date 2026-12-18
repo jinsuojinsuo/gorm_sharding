@@ -17,11 +17,19 @@ func (p *Plugin) executeRawWriteAcrossShards(db *gorm.DB) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
+	if p.rawSubqueryHasLogicalTable(stmt) {
+		return true, fmt.Errorf("gorm_sharding: raw subquery referencing a logical sharded table is not supported")
+	}
 	cfg, targets, ok, err := p.rawWriteTargets(db, stmt, db.Statement.Vars)
-	if err != nil || !ok || len(targets) <= 1 {
+	if err != nil || !ok {
 		return ok && err != nil, err
 	}
-	if rawWriteHasLimit(stmt) {
+	if len(targets) == 0 {
+		// 矛盾范围或扫描窗口内没有物理表时，Raw 写入同样成功返回零影响行数。
+		setEmptyWriteResult(db)
+		return true, nil
+	}
+	if len(targets) > 1 && rawWriteHasLimit(stmt) {
 		// 多分表逐表执行 LIMIT 会把单表的全局限制放大为“每张表各 LIMIT 一次”，
 		// 无法保持单逻辑表的 UPDATE/DELETE 语义，必须明确拒绝。
 		return true, fmt.Errorf("gorm_sharding: limit across shards is not supported")
@@ -56,7 +64,7 @@ func (p *Plugin) executeRawWriteAcrossShards(db *gorm.DB) (bool, error) {
 	}
 
 	var rows int64
-	if hasActiveTransaction(db) {
+	if len(targets) == 1 || hasActiveTransaction(db) {
 		rows, err = execute(db)
 	} else {
 		err = db.Transaction(func(tx *gorm.DB) error {
@@ -137,9 +145,6 @@ func (p *Plugin) rawWriteTargets(db *gorm.DB, stmt sqlparser.Statement, vars []i
 	if !routed {
 		targets = p.manager.tables(db, cfg, time.Now())
 	}
-	if len(targets) == 0 {
-		return ShardingConfig{}, nil, true, fmt.Errorf("gorm_sharding: no target table for %s", table.Name.String())
-	}
 	return cfg, targets, true, nil
 }
 
@@ -169,6 +174,33 @@ func (p *Plugin) rawStatementReferencesShardedTable(stmt sqlparser.Statement) bo
 	return found
 }
 
+// rawSubqueryHasLogicalTable 只检查子查询的真实表来源，不把列限定名或局部别名当成访问分表。
+func (p *Plugin) rawSubqueryHasLogicalTable(stmt sqlparser.Statement) bool {
+	root, _ := stmt.(*sqlparser.Select)
+	found := false
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		query, ok := node.(*sqlparser.Select)
+		if !ok || query == root {
+			return true, nil
+		}
+		for _, source := range query.From {
+			_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+				aliased, ok := node.(*sqlparser.AliasedTableExpr)
+				if !ok {
+					return true, nil
+				}
+				if table, ok := aliased.Expr.(sqlparser.TableName); ok {
+					_, registered := p.configByPrefix(table.Name.String())
+					found = found || registered
+				}
+				return false, nil
+			}, source)
+		}
+		return !found, nil
+	}, stmt)
+	return found
+}
+
 // rawWriteSQLForTable 克隆 Raw 写入 AST 并把唯一逻辑表改写为指定真实分表。
 func rawWriteSQLForTable(stmt sqlparser.Statement, table string) (string, error) {
 	clone := sqlparser.CloneStatement(stmt)
@@ -182,9 +214,73 @@ func rawWriteSQLForTable(stmt sqlparser.Statement, table string) (string, error)
 	if aliased == nil {
 		return "", fmt.Errorf("gorm_sharding: raw write must target one table")
 	}
-	aliased.Expr = sqlparser.TableName{Name: sqlparser.NewIdentifierCS(table)}
+	replaceRawTable(clone, aliased, table)
 	parsed := sqlparser.NewParsedQuery(clone)
 	return restorePositionalBindVars(parsed.Query, parsed.BindLocations()), nil
+}
+
+// replaceRawTable 同步改写主表及其限定列，保留显式别名和数据库限定名。
+func replaceRawTable(stmt sqlparser.Statement, aliased *sqlparser.AliasedTableExpr, physical string) {
+	original := aliased.Expr.(sqlparser.TableName)
+	target := original
+	target.Name = sqlparser.NewIdentifierCS(physical)
+	aliased.Expr = target
+	if aliased.As.String() != "" {
+		// 有显式别名时，列和 DELETE 目标引用别名，不应改成物理表名。
+		return
+	}
+	name := original.Name.String()
+	root, _ := stmt.(*sqlparser.Select)
+	sqlparser.Rewrite(stmt, func(cursor *sqlparser.Cursor) bool {
+		node := cursor.Node()
+		if nested, ok := node.(*sqlparser.Select); ok && nested != root && selectBindsTableName(nested, name) {
+			// 子查询同名别名遮蔽外层表，不能误改它的局部列引用。
+			return false
+		}
+		switch column := node.(type) {
+		case *sqlparser.ColName:
+			if column.Qualifier.Name.String() == name {
+				// Vitess 的克隆会共享列节点，必须替换副本，不能原地污染下一张分表。
+				copy := *column
+				copy.Qualifier.Name = target.Name
+				cursor.Replace(&copy)
+			}
+		case *sqlparser.StarExpr:
+			if column.TableName.Name.String() == name {
+				copy := *column
+				copy.TableName.Name = target.Name
+				cursor.Replace(&copy)
+			}
+		}
+		return true
+	}, nil)
+	if deletion, ok := stmt.(*sqlparser.Delete); ok {
+		for index, targetTable := range deletion.Targets {
+			if targetTable.Name.String() == name {
+				deletion.Targets[index].Name = target.Name
+			}
+		}
+	}
+}
+
+// selectBindsTableName 判断子查询是否在当前作用域声明了与外层表同名的来源。
+func selectBindsTableName(stmt *sqlparser.Select, name string) bool {
+	bound := false
+	for _, source := range stmt.From {
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			aliased, ok := node.(*sqlparser.AliasedTableExpr)
+			if !ok {
+				return true, nil
+			}
+			binding := aliased.As.String()
+			if table, ok := aliased.Expr.(sqlparser.TableName); binding == "" && ok {
+				binding = table.Name.String()
+			}
+			bound = bound || binding == name
+			return false, nil
+		}, source)
+	}
+	return bound
 }
 
 // hasActiveTransaction 判断当前 GORM 连接池是否已处于事务中。
@@ -204,6 +300,9 @@ func (p *Plugin) rewriteRawSQL(db *gorm.DB) (string, bool, error) {
 	stmt, err := sqlparser.NewTestParser().Parse(sql)
 	if err != nil {
 		return "", false, err
+	}
+	if p.rawSubqueryHasLogicalTable(stmt) {
+		return "", false, fmt.Errorf("gorm_sharding: raw subquery referencing a logical sharded table is not supported")
 	}
 
 	changed, err := p.rewriteStatementTable(db, stmt, db.Statement.Vars)
@@ -257,7 +356,7 @@ func (p *Plugin) rewriteAliasedTable(db *gorm.DB, aliased *sqlparser.AliasedTabl
 	}
 	changed, err := p.rewriteTableName(db, &table, stmt, vars)
 	if changed {
-		aliased.Expr = table
+		replaceRawTable(stmt, aliased, table.Name.String())
 	}
 	return changed, err
 }

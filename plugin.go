@@ -9,6 +9,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
+	"vitess.io/vitess/go/vt/sqlparser"
 )
 
 const (
@@ -158,6 +159,10 @@ func (p *Plugin) configFor(db *gorm.DB) (ShardingConfig, bool, error) {
 	if db.Statement.Schema != nil {
 		cfg, ok := p.configs[db.Statement.Schema.Table]
 		if !ok {
+			return ShardingConfig{}, false, nil
+		}
+		if table, _ := statementTableSource(db); table != cfg.TablePrefix {
+			// Table() 显式选择其他物理表或派生来源时，继续使用 GORM 原本的来源。
 			return ShardingConfig{}, false, nil
 		}
 		if err := validateShardingKey(db.Statement.Schema, cfg); err != nil {
@@ -425,15 +430,21 @@ func (p *Plugin) execUpdateAcrossTables(db *gorm.DB) {
 		db.AddError(err)
 		return
 	}
+	updates, err := splitUpdateValues(db)
+	if err != nil {
+		db.AddError(err)
+		return
+	}
 	rows, err := executeMultiShardWrite(db, func(writeDB *gorm.DB) (int64, error) {
 		var rows int64
 		for _, table := range tables {
 			// Update/Delete 没有分表条件时扫描最近 N 张表，每张表独立执行并累加影响行数。
-			tx := writeDB.Session(&gorm.Session{NewDB: true}).Table(writeDB.Statement.Table)
+			// 业务 Hook 已在最外层执行，内部拆表只负责写入，避免重复触发。
+			tx := writeDB.Session(&gorm.Session{NewDB: true, SkipHooks: true}).Table(writeDB.Statement.Table)
 			copyWriteState(tx, writeDB)
 			setStatementTable(tx, table)
 			tx = tx.Set(skipKey, true)
-			tx = tx.Model(writeDB.Statement.Model).Updates(writeDB.Statement.Dest)
+			tx = tx.Model(writeDB.Statement.Model).Updates(updates)
 			if tx.Error != nil {
 				if p.manager.isMissingTargetTable(tx, cfg, table, tx.Error) {
 					continue
@@ -470,11 +481,16 @@ func (p *Plugin) execUpdateGroups(db *gorm.DB, cfg ShardingConfig, groups map[st
 		db.AddError(err)
 		return
 	}
+	updates, err := splitUpdateValues(db)
+	if err != nil {
+		db.AddError(err)
+		return
+	}
 
 	rows, err := executeMultiShardWrite(db, func(writeDB *gorm.DB) (int64, error) {
 		var rows int64
 		for table, values := range groups {
-			tx := p.updateShardValues(writeDB, table, values.Interface())
+			tx := p.updateShardValues(writeDB, table, values.Interface(), updates)
 			if tx.Error != nil {
 				if p.manager.isMissingTargetTable(tx, cfg, table, tx.Error) {
 					continue
@@ -542,7 +558,8 @@ func (p *Plugin) execDeleteAcrossTables(db *gorm.DB) {
 		var rows int64
 		for _, table := range tables {
 			// Delete 多表扫描也必须走 GORM 公共 API，让 GORM 自己完成 Statement 初始化。
-			tx := writeDB.Session(&gorm.Session{NewDB: true}).Table(writeDB.Statement.Table)
+			// 业务 Hook 已在最外层执行，内部拆表只负责写入，避免重复触发。
+			tx := writeDB.Session(&gorm.Session{NewDB: true, SkipHooks: true}).Table(writeDB.Statement.Table)
 			copyWriteState(tx, writeDB)
 			setDeleteStatementTable(tx, table)
 			tx = tx.Set(skipKey, true)
@@ -743,19 +760,51 @@ func setEmptyWriteResult(db *gorm.DB) {
 
 // setStatementTable 把当前 GORM Statement 的逻辑表切换成真实分表。
 func setStatementTable(db *gorm.DB, table string) {
-	alias := db.Statement.Table
+	_, alias := statementTableSource(db)
 	if alias == "" {
 		alias = table
-		db.Statement.Table = table
 	}
+	db.Statement.Table = alias
 	// 保留逻辑表名或用户指定的别名，使 WHERE 及 GORM 自动生成的限定列继续有效。
-	db.Statement.TableExpr = &clause.Expr{SQL: db.Statement.Quote(table) + " AS " + db.Statement.Quote(alias)}
+	db.Statement.TableExpr = &clause.Expr{SQL: db.Statement.Quote(table) + " AS " + quoteMySQLIdentifier(alias)}
+}
+
+// statementTableSource 使用 AST 读取真实来源和别名，兼容 GORM 未识别的带引号别名。
+func statementTableSource(db *gorm.DB) (string, string) {
+	if db.Statement.TableExpr == nil {
+		return db.Statement.Table, db.Statement.Table
+	}
+	statement, err := sqlparser.NewTestParser().Parse("SELECT 1 FROM " + db.Statement.TableExpr.SQL)
+	if err != nil {
+		return "", db.Statement.Table
+	}
+	query, ok := statement.(*sqlparser.Select)
+	if !ok || len(query.From) != 1 {
+		return "", db.Statement.Table
+	}
+	source, ok := query.From[0].(*sqlparser.AliasedTableExpr)
+	if !ok {
+		return "", db.Statement.Table
+	}
+	table, ok := source.Expr.(sqlparser.TableName)
+	if !ok {
+		return "", source.As.String()
+	}
+	name := table.Name.String()
+	alias := source.As.String()
+	if alias == "" {
+		alias = name
+	}
+	if table.Qualifier.String() != "" {
+		name = table.Qualifier.String() + "." + name
+	}
+	return name, alias
 }
 
 // setDeleteStatementTable 使用 MySQL 5.5 也支持的 DELETE alias FROM table AS alias 语法。
 func setDeleteStatementTable(db *gorm.DB, table string) {
 	setStatementTable(db, table)
-	db.Statement.AddClause(clause.Delete{Modifier: db.Statement.Quote(db.Statement.Table)})
+	db.Statement.AddClause(clause.Delete{Modifier: quoteMySQLIdentifier(db.Statement.Table)})
 }
 
 // hasCrossShardLocking 判断查询是否包含 GORM 的 FOR UPDATE、FOR SHARE 等锁定子句。
@@ -797,7 +846,7 @@ func (p *Plugin) routeReadTables(db *gorm.DB, cfg ShardingConfig) []string {
 	// Find 的结果对象可能预先带有字段值，但 GORM 不会把这些值变成 WHERE 条件。
 	// 读取路由必须与 GORM 实际生成的筛选条件一致，避免错误地漏扫分表。
 	if where, ok := db.Statement.Clauses["WHERE"].Expression.(clause.Where); ok {
-		tables, ok, err := tablesFromExprs(where.Exprs, cfg, cfg.ShardingKey)
+		tables, ok, err := tablesFromExprs(where.Exprs, cfg, qualifiedShardingKey(db, cfg))
 		if err != nil {
 			db.AddError(err)
 			return nil
@@ -807,6 +856,15 @@ func (p *Plugin) routeReadTables(db *gorm.DB, cfg ShardingConfig) []string {
 		}
 	}
 	return p.manager.tables(db, cfg, time.Now())
+}
+
+// qualifiedShardingKey 限定当前操作的字段归属，避免 JOIN 表的同名时间参与主表路由。
+func qualifiedShardingKey(db *gorm.DB, cfg ShardingConfig) string {
+	_, alias := statementTableSource(db)
+	if alias == "" {
+		return cfg.ShardingKey
+	}
+	return quoteMySQLIdentifier(alias) + "." + cfg.ShardingKey
 }
 
 // routeWriteTables 根据写入模型或 WHERE 条件计算 Update、Delete 的真实分表列表。

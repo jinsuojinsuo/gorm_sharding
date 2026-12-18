@@ -1,6 +1,7 @@
 package gorm_sharding
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"time"
@@ -36,7 +37,7 @@ func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]
 		if !value.CanAddr() {
 			return nil, gorm.ErrInvalidValue
 		}
-		t, ok := normalizeModelShardingTime(value, db.Statement.Schema, cfg, now)
+		t, ok := normalizeModelShardingTime(db.Statement.Context, value, db.Statement.Schema, cfg, now)
 		if !ok {
 			return nil, fmt.Errorf("gorm_sharding: sharding key %s must be time.Time", cfg.ShardingKey)
 		}
@@ -56,7 +57,7 @@ func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]
 	groups := make(map[string]createValueGroup)
 	for i := 0; i < value.Len(); i++ {
 		elem := value.Index(i)
-		t, ok := normalizeModelShardingTime(elem, db.Statement.Schema, cfg, now)
+		t, ok := normalizeModelShardingTime(db.Statement.Context, elem, db.Statement.Schema, cfg, now)
 		if !ok {
 			return nil, fmt.Errorf("gorm_sharding: sharding key %s must be time.Time", cfg.ShardingKey)
 		}
@@ -75,7 +76,7 @@ func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]
 }
 
 // normalizeModelShardingTime 将待插入实体的分表字段转换为固定分表时区，并返回转换后的值。
-func normalizeModelShardingTime(value reflect.Value, schema *schema.Schema, cfg ShardingConfig, now time.Time) (time.Time, bool) {
+func normalizeModelShardingTime(ctx context.Context, value reflect.Value, schema *schema.Schema, cfg ShardingConfig, now time.Time) (time.Time, bool) {
 	for value.Kind() == reflect.Ptr {
 		if value.IsNil() {
 			return time.Time{}, false
@@ -85,13 +86,17 @@ func normalizeModelShardingTime(value reflect.Value, schema *schema.Schema, cfg 
 	if value.Kind() != reflect.Struct {
 		return time.Time{}, false
 	}
-	fieldName := cfg.ShardingKey
+	var field reflect.Value
 	if schema != nil {
-		if field := schema.LookUpField(cfg.ShardingKey); field != nil {
-			fieldName = field.Name
+		mapped := schema.LookUpField(cfg.ShardingKey)
+		if mapped == nil || mapped.FieldType != reflect.TypeOf(time.Time{}) {
+			return time.Time{}, false
 		}
+		// GORM 按完整字段路径定位，并为尚未初始化的嵌入指针分配空间。
+		field = mapped.ReflectValueOf(ctx, value)
+	} else {
+		field = value.FieldByName(cfg.ShardingKey)
 	}
-	field := value.FieldByName(fieldName)
 	if !field.IsValid() {
 		return time.Time{}, false
 	}
@@ -141,14 +146,18 @@ func valueTime(v reflect.Value, s *schema.Schema, key string) (time.Time, bool) 
 	if v.Kind() != reflect.Struct {
 		return time.Time{}, false
 	}
-	fieldName := key
 	if s != nil {
 		if f := s.LookUpField(key); f != nil {
-			// ShardingKey 通常写数据库列名，例如 created_at；这里映射回 Go 字段名 CreatedAt。
-			fieldName = f.Name
+			// 读取路由不分配嵌入对象；空指针或零值交由 WHERE 条件继续定位。
+			_, zero := f.ValueOf(context.Background(), v)
+			if zero {
+				return time.Time{}, false
+			}
+			t, ok := f.ReflectValueOf(context.Background(), v).Interface().(time.Time)
+			return t, ok && !t.IsZero()
 		}
 	}
-	f := v.FieldByName(fieldName)
+	f := v.FieldByName(key)
 	if !f.IsValid() {
 		return time.Time{}, false
 	}

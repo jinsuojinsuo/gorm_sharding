@@ -116,6 +116,8 @@ type ShardingConfig struct {
 
 `TablePrefix` 由业务侧显式配置，插件不再接收模型参数。它必须与模型的 `TableName()` 返回值一致；未实现 `TableName()` 时，填写 GORM 默认命名规则解析出的表名。每个逻辑表只能注册一次。
 
+显式使用 `Table()` 选择其他物理表或派生来源时，插件保留该来源并交回原生 GORM；这类操作不再应用逻辑表路由及分表字段保护。逻辑表的显式别名会保留，包含反引号的别名也支持。
+
 `Location` 必须显式配置，插件会在所有表名计算、范围路由、最近周期扫描和自动清理时将时间转换到该时区。相同时间点使用 UTC 与 `Asia/Shanghai` 可能属于不同日期或小时分表，业务进程必须为同一逻辑表使用同一 `Location`。
 
 ### 自动清理历史分表
@@ -212,6 +214,8 @@ err := db.Where("name = ?", "alice").Find(&users).Error
 
 跨分表 `Count`、`COUNT(DISTINCT ...)`、`SUM`、`MIN`、`MAX`、`AVG`、`Group By`、`Having` 会由 MySQL 执行全局查询：插件使用 `UNION ALL` 合并各真实分表的原始行，再在外层保留原始 SQL 的 `SELECT`、聚合、分组、排序和分页。
 
+其他由 SQL AST 识别的聚合函数，例如 `GROUP_CONCAT`，也使用完整原始行集聚合；外层分页不会提前截断各分表的聚合输入。
+
 跨分表普通 GORM 查询不支持子查询，包括相关子查询、`EXISTS` 和派生表；会返回 `gorm_sharding: subquery across shards is not supported`。单分表查询不受此限制。
 
 跨分表查询不支持 `Preload`，会返回 `gorm_sharding: preload across shards is not supported`。关联模型可能也是分表模型，预加载条件通常无法提供关联表的分表字段，插件不会静默返回不完整关联数据。
@@ -294,7 +298,10 @@ db.Where(clause.Eq{Column: "created_at", Value: createdAt})
 db.Where(clause.Gte{Column: "created_at", Value: start}).
 	Where(clause.Lt{Column: "created_at", Value: end})
 db.Where(clause.IN{Column: "created_at", Values: []interface{}{t1, t2}})
+db.Where(clause.Like{Column: "created_at", Value: "2026-08-04%"})
 ```
+
+链式 `Where(...).Or(...)` 按 OR 合并各分支，保留 SQL 的 AND 优先级。带表限定名的条件只会把当前逻辑表或其别名的时间字段用于路由；JOIN 表或普通子查询的同名字段不会被当作主表分表字段。
 
 分表字段模型值仍必须是 `time.Time`。`Where`、`clause` 和 Raw SQL 的 `ShardingKey` 绑定参数支持 `time.Time`、RFC3339 字符串，以及 `2006-01-02`、`2006/01/02`、`2006-01-02 15:04:05`、`2006/01/02 15:04:05`、`2006-01-02T15:04:05`。无时区字符串按 `Location` 解释；RFC3339 字符串按自身偏移量解析后转换到 `Location`。
 
@@ -322,6 +329,10 @@ db.Where(`created_at > "2026-08-01"`)    // 不支持：SQL 内联日期字面�
 只包含主键的 `Update`、`Updates`、`Delete` 会返回错误；分表间主键可能重复，单条写入必须同时包含可识别的分表字段条件。
 
 多分表 `Create`、`Update`、`Delete` 会复用外层事务；没有外层事务时，即使配置了 `SkipDefaultTransaction`，插件也会创建内部事务，避免部分分表写入成功。
+
+内部拆表写入不会重复触发业务 Hook；更新字段仍由 GORM 计算，保留自动更新时间及 `Select`、`Omit`、`UpdateColumn` 的原生行为。局部更新结构体和嵌入模型字段按各自 Schema 的完整字段路径处理。
+
+主键保护也适用于复合主键。分表时间字段若配置为自动更新时间，隐式更新时间和显式 `SET` 都不能绕过禁止修改分表时间的限制；需通过 `Omit` 明确排除该字段后再更新其他字段。声明为仅创建可写的分表字段不会阻止其他字段更新。
 
 ```go
 res := db.Model(&User{}).
@@ -418,6 +429,12 @@ go test ./... -run TestRequirement -count=1 -v
 
 测试只会创建和清理 `gs_req_` 前缀的测试表。
 
+新增的真实回归测试使用各用例独立的 `gs_live_` 表前缀，并在结束后清理。无需 MySQL 的缺陷回归及竞态检测可单独执行：
+
+```bash
+go test bug_repro_test.go review_regression_test.go -count=1 -race
+```
+
 ## 已知限制
 
 1. 第一版只支持 MySQL。
@@ -439,7 +456,7 @@ go test ./... -run TestRequirement -count=1 -v
 
 1. `MaxScanTables` 控制最多扫描多少张分表，不代表最多执行多少次元数据查询。
 2. `gorm_sharding.AutoMigrate` 会对每张历史表执行 GORM 迁移检查，字段和索引越多，`information_schema` 查询越多。
-3. 最近表列表按当前分片缓存，切到新分片时缓存 key 会变化。
+3. 最近表列表只缓存窗口内全部周期均已存在的结果，切到新分片时缓存 key 会变化。不缓存缺失周期，避免其他连接新建分表后继续漏读；窗口不完整时，每次扫描会重新查询一次表列表元数据。
 4. 自动创建新分表后会清理最近表列表缓存，避免切表瞬间继续使用旧列表。
 5. 执行 SQL 前不会逐表检查是否存在；如果执行后遇到 MySQL `1146 Table doesn't exist`，会清理缓存并按表不存在处理。
 

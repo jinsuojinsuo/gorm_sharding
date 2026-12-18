@@ -1116,7 +1116,7 @@ func columnCandidates(key string) []string {
 	}
 }
 
-// tablesForRangeBounds 根据时间范围倒推出最多 MaxScanTables 张真实分表。
+// tablesForRangeBounds 返回显式时间范围内的全部真实分表。
 func tablesForRangeBounds(cfg ShardingConfig, bounds timeRangeBounds) []string {
 	start, end := cfg.shardTime(bounds.start), cfg.shardTime(bounds.end)
 	if end.Before(start) || (end.Equal(start) && (bounds.startExclusive || bounds.endExclusive)) {
@@ -1135,7 +1135,8 @@ func tablesForRangeBounds(cfg ShardingConfig, bounds timeRangeBounds) []string {
 	seen := make(map[string]struct{})
 	cursor := end
 	startTable := cfg.tableName(start)
-	for i := 0; i < cfg.MaxScanTables; i++ {
+	// MaxScanTables 只限制无完整时间条件的扫描，不能截断业务明确请求的范围。
+	for !cursor.Before(start) || cfg.tableName(cursor) == startTable {
 		table := cfg.tableName(cursor)
 		if _, ok := seen[table]; !ok {
 			out = append(out, table)
@@ -1145,7 +1146,7 @@ func tablesForRangeBounds(cfg ShardingConfig, bounds timeRangeBounds) []string {
 		if table == startTable {
 			break
 		}
-		// 从结束时间往前推，能优先命中较新的分表，并受 MaxScanTables 保护。
+		// 从结束时间往前推，直到起始周期；策略负责返回前一个周期。
 		cursor = cfg.Strategy.Prev(cursor)
 	}
 	return out

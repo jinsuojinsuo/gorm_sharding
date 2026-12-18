@@ -22,6 +22,13 @@ func (p *Plugin) executeCombinedRow(db *gorm.DB, cfg ShardingConfig, tables []st
 
 // executeCombined 执行组合 SQL；首次执行返回 1146 时才检查候选表并至多重试一次。
 func (p *Plugin) executeCombined(db *gorm.DB, cfg ShardingConfig, tables []string, execute func(*gorm.DB)) error {
+	rowsMode, hasRowsMode := db.Get("rows")
+	restoreRowsMode := func() {
+		// Row 回调会消费 rows 标记，每次重试前恢复调用方原本要求的结果类型。
+		if hasRowsMode {
+			db.Statement.Settings.Store("rows", rowsMode)
+		}
+	}
 	run := func(targets []string) error {
 		sql, vars, err := p.buildCombinedQuery(db, targets)
 		if err != nil {
@@ -30,6 +37,7 @@ func (p *Plugin) executeCombined(db *gorm.DB, cfg ShardingConfig, tables []strin
 		db.Statement.SQL.Reset()
 		db.Statement.SQL.WriteString(sql)
 		db.Statement.Vars = vars
+		restoreRowsMode()
 		execute(db)
 		return db.Error
 	}
@@ -50,13 +58,20 @@ func (p *Plugin) executeCombined(db *gorm.DB, cfg ShardingConfig, tables []strin
 		db.Statement.Result.RowsAffected = 0
 	}
 	if len(retryTables) == 0 {
-		return nil
+		if isRows, _ := rowsMode.(bool); hasRowsMode && isRows {
+			// 没有任何真实表时无法保留 Rows 的原始列结构，明确返回缺表错误。
+			return err
+		}
+		restoreRowsMode()
+		p.executeEmptyRead(db, execute)
+		return db.Error
 	}
 	if len(retryTables) == 1 {
 		// 组合查询退化为单表后交回原始回调，避免 buildCombinedQuery 拒绝单表输入。
 		db.Statement.SQL.Reset()
 		db.Statement.Vars = nil
 		setStatementTable(db, retryTables[0])
+		restoreRowsMode()
 		execute(db)
 		return db.Error
 	}

@@ -14,6 +14,7 @@ import (
 const (
 	pluginName = "gorm_sharding"
 	skipKey    = "gorm_sharding:skip"
+	cleanupKey = "gorm_sharding:cleanup"
 )
 
 // Plugin 是 GORM 分表插件主体，保存模型配置并接管 GORM 核心回调。
@@ -95,6 +96,10 @@ func (p *Plugin) Initialize(db *gorm.DB) error {
 	}
 	if err := db.Callback().Raw().Replace("gorm:raw", p.raw); err != nil {
 		return err
+	}
+	if err := db.Callback().Create().After("gorm:commit_or_rollback_transaction").
+		Register("gorm_sharding:cleanup", p.cleanupAfterCreate); err != nil {
+		return fmt.Errorf("gorm_sharding: register cleanup callback err:%w", err)
 	}
 	p.initialized = true
 	return nil
@@ -191,6 +196,8 @@ func (p *Plugin) create(db *gorm.DB) {
 		db.AddError(fmt.Errorf("gorm_sharding: updating sharding key %s is not supported", cfg.ShardingKey))
 		return
 	}
+	// 内部批量写入共享这个待清理对象，由最外层 Create 在成功提交后统一处理。
+	db.Statement.Settings.Store(cleanupKey, &shardCleanup{cfg: cfg})
 
 	groups, err := p.groupCreateValues(db, cfg)
 	if err != nil {
@@ -200,7 +207,9 @@ func (p *Plugin) create(db *gorm.DB) {
 	if len(groups) == 1 {
 		for table := range groups {
 			// 单分表插入不预查元数据，直接执行；只有 MySQL 返回 1146 后才建表并重试。
-			setStatementTable(db, table)
+			// INSERT 使用物理表名；查询和更新使用的表别名不能带入 INSERT。
+			db.Statement.Table = table
+			db.Statement.TableExpr = &clause.Expr{SQL: db.Statement.Quote(table)}
 			p.createFn(db)
 			if isMissingTableError(db.Error) && cfg.AutoCreateTable {
 				// 表在存在性缓存命中后被外部删除时，清理缓存、重建一次并重试本次写入。
@@ -243,6 +252,25 @@ func (p *Plugin) create(db *gorm.DB) {
 	db.RowsAffected = rows
 	if db.Statement.Result != nil {
 		db.Statement.Result.RowsAffected = rows
+	}
+}
+
+// cleanupAfterCreate 在插件负责的事务提交后清理；业务外层事务仍保持不执行 DDL。
+func (p *Plugin) cleanupAfterCreate(db *gorm.DB) {
+	if skipped, _ := db.Get(skipKey); skipped == true {
+		return
+	}
+	value, ok := db.Get(cleanupKey)
+	if !ok {
+		return
+	}
+	db.Statement.Settings.Delete(cleanupKey)
+	cleanup, ok := value.(*shardCleanup)
+	if !ok || cleanup.at.IsZero() || db.Error != nil || hasActiveTransaction(db) {
+		return
+	}
+	if err := p.manager.cleanupExpiredTables(db, cleanup.cfg, cleanup.at); err != nil {
+		db.AddError(fmt.Errorf("gorm_sharding: write committed but cleanup expired shards failed err:%w", err))
 	}
 }
 
@@ -315,6 +343,8 @@ func (p *Plugin) query(db *gorm.DB) {
 		}
 		p.queryFn(db)
 		if len(tables) == 1 && p.handleMissingTable(db, cfg, tables[0]) {
+			// 交回 GORM 扫描空结果，清空旧切片，并为 First/Take 保留未找到错误。
+			p.executeEmptyRead(db, p.queryFn)
 			return
 		}
 		return
@@ -399,13 +429,13 @@ func (p *Plugin) execUpdateAcrossTables(db *gorm.DB) {
 		var rows int64
 		for _, table := range tables {
 			// Update/Delete 没有分表条件时扫描最近 N 张表，每张表独立执行并累加影响行数。
-			tx := writeDB.Session(&gorm.Session{NewDB: true}).Table(table)
+			tx := writeDB.Session(&gorm.Session{NewDB: true}).Table(writeDB.Statement.Table)
 			copyWriteState(tx, writeDB)
+			setStatementTable(tx, table)
 			tx = tx.Set(skipKey, true)
 			tx = tx.Model(writeDB.Statement.Model).Updates(writeDB.Statement.Dest)
 			if tx.Error != nil {
-				if isMissingTableError(tx.Error) {
-					p.manager.invalidate(cfg, table)
+				if p.manager.isMissingTargetTable(tx, cfg, table, tx.Error) {
 					continue
 				}
 				return 0, tx.Error
@@ -446,8 +476,7 @@ func (p *Plugin) execUpdateGroups(db *gorm.DB, cfg ShardingConfig, groups map[st
 		for table, values := range groups {
 			tx := p.updateShardValues(writeDB, table, values.Interface())
 			if tx.Error != nil {
-				if isMissingTableError(tx.Error) {
-					p.manager.invalidate(cfg, table)
+				if p.manager.isMissingTargetTable(tx, cfg, table, tx.Error) {
 					continue
 				}
 				return 0, tx.Error
@@ -497,7 +526,7 @@ func (p *Plugin) execDeleteAcrossTables(db *gorm.DB) {
 	}
 	if len(tables) <= 1 {
 		if len(tables) == 1 {
-			setStatementTable(db, tables[0])
+			setDeleteStatementTable(db, tables[0])
 		}
 		p.deleteFn(db)
 		if len(tables) == 1 && p.handleMissingTable(db, cfg, tables[0]) {
@@ -513,13 +542,13 @@ func (p *Plugin) execDeleteAcrossTables(db *gorm.DB) {
 		var rows int64
 		for _, table := range tables {
 			// Delete 多表扫描也必须走 GORM 公共 API，让 GORM 自己完成 Statement 初始化。
-			tx := writeDB.Session(&gorm.Session{NewDB: true}).Table(table)
+			tx := writeDB.Session(&gorm.Session{NewDB: true}).Table(writeDB.Statement.Table)
 			copyWriteState(tx, writeDB)
+			setDeleteStatementTable(tx, table)
 			tx = tx.Set(skipKey, true)
 			tx = tx.Delete(writeDB.Statement.Dest)
 			if tx.Error != nil {
-				if isMissingTableError(tx.Error) {
-					p.manager.invalidate(cfg, table)
+				if p.manager.isMissingTargetTable(tx, cfg, table, tx.Error) {
 					continue
 				}
 				return 0, tx.Error
@@ -542,7 +571,7 @@ func (p *Plugin) execDeleteAcrossTables(db *gorm.DB) {
 func (p *Plugin) execDeleteGroups(db *gorm.DB, cfg ShardingConfig, groups map[string]reflect.Value) {
 	if len(groups) == 1 {
 		for table := range groups {
-			setStatementTable(db, table)
+			setDeleteStatementTable(db, table)
 			p.deleteFn(db)
 			if p.handleMissingTable(db, cfg, table) {
 				return
@@ -560,8 +589,7 @@ func (p *Plugin) execDeleteGroups(db *gorm.DB, cfg ShardingConfig, groups map[st
 		for table, values := range groups {
 			tx := p.deleteShardValues(writeDB, table, values.Interface())
 			if tx.Error != nil {
-				if isMissingTableError(tx.Error) {
-					p.manager.invalidate(cfg, table)
+				if p.manager.isMissingTargetTable(tx, cfg, table, tx.Error) {
 					continue
 				}
 				return 0, tx.Error
@@ -715,9 +743,19 @@ func setEmptyWriteResult(db *gorm.DB) {
 
 // setStatementTable 把当前 GORM Statement 的逻辑表切换成真实分表。
 func setStatementTable(db *gorm.DB, table string) {
-	// GORM 构建 SQL 时会同时参考 Table 和 TableExpr，两者都需要切到真实分表。
-	db.Statement.Table = table
-	db.Statement.TableExpr = &clause.Expr{SQL: db.Statement.Quote(table)}
+	alias := db.Statement.Table
+	if alias == "" {
+		alias = table
+		db.Statement.Table = table
+	}
+	// 保留逻辑表名或用户指定的别名，使 WHERE 及 GORM 自动生成的限定列继续有效。
+	db.Statement.TableExpr = &clause.Expr{SQL: db.Statement.Quote(table) + " AS " + db.Statement.Quote(alias)}
+}
+
+// setDeleteStatementTable 使用 MySQL 5.5 也支持的 DELETE alias FROM table AS alias 语法。
+func setDeleteStatementTable(db *gorm.DB, table string) {
+	setStatementTable(db, table)
+	db.Statement.AddClause(clause.Delete{Modifier: db.Statement.Quote(db.Statement.Table)})
 }
 
 // hasCrossShardLocking 判断查询是否包含 GORM 的 FOR UPDATE、FOR SHARE 等锁定子句。
@@ -782,10 +820,9 @@ func (p *Plugin) routeWriteTables(db *gorm.DB, cfg ShardingConfig) []string {
 
 // handleMissingTable 清理被外部删除的表缓存，并把本次操作按目标表不存在处理。
 func (p *Plugin) handleMissingTable(db *gorm.DB, cfg ShardingConfig, table string) bool {
-	if !isMissingTableError(db.Error) {
+	if !p.manager.isMissingTargetTable(db, cfg, table, db.Error) {
 		return false
 	}
-	p.manager.invalidate(cfg, table)
 	db.Error = nil
 	db.RowsAffected = 0
 	if db.Statement.Result != nil {

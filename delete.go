@@ -46,8 +46,9 @@ func (p *Plugin) groupDeleteValues(db *gorm.DB, cfg ShardingConfig) (groups map[
 
 // deleteShardValues 删除一个真实分表中的一组实体，并保留调用方已有的 WHERE、Select、Unscoped 等状态。
 func (p *Plugin) deleteShardValues(db *gorm.DB, table string, values interface{}) *gorm.DB {
-	tx := db.Session(&gorm.Session{NewDB: true, SkipHooks: true}).Table(table)
+	tx := db.Session(&gorm.Session{NewDB: true, SkipHooks: true}).Table(db.Statement.Table)
 	copyWriteState(tx, db)
+	setDeleteStatementTable(tx, table)
 	tx = tx.Set(skipKey, true)
 	return tx.Delete(values)
 }

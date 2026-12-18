@@ -120,9 +120,13 @@ type ShardingConfig struct {
 
 ### 自动清理历史分表
 
-`MaxRetainTables` 按时间窗口而非实际已建表数量计算。设为 `N` 后，插件在创建当前周期的新分表成功时，保留当前周期及此前连续 `N-1` 个周期，并删除窗口外可识别的同前缀分表。例如按月分表且 `MaxRetainTables: 3`，在 2026 年 8 月创建新分表后保留 `202606`、`202607`、`202608`，删除更早月份的表；中间某月未建表也计入窗口。
+`MaxRetainTables` 按时间窗口而非实际已建表数量计算。设为 `N` 后，插件在创建当前周期的新分表并成功完成写入后，保留当前周期及此前连续 `N-1` 个周期，并删除窗口外可识别的同前缀分表。例如按月分表且 `MaxRetainTables: 3`，在 2026 年 8 月创建新分表后保留 `202606`、`202607`、`202608`，删除更早月份的表；中间某月未建表也计入窗口。
 
 自动清理支持内置和自定义策略。自定义 `ShardingStrategy` 必须正确实现 `ParseSuffix`，将真实分表后缀解析为该分表周期的开始时间；无法解析的同前缀表不会被删除。启用自动清理时，`MaxRetainTables` 必须大于或等于 `MaxScanTables`，否则 `Register` 会返回错误。外层事务内首次建表不会执行清理，避免 MySQL `DROP TABLE` 的隐式提交影响业务事务。
+
+GORM 默认事务和插件内部事务会在提交成功后执行清理；禁用默认事务的单表写入也支持清理。若提交后的清理失败，返回错误会包含 `write committed but cleanup expired shards failed`，此时本次写入已经提交，不能将该错误当作业务写入回滚。
+
+`CreateInBatches` 在 GORM 为多个批次包裹的外层事务中执行时，也受外层事务限制：当前不在这些批次回调中自动清理，以避免清理发生在整批提交之前。
 
 ```go
 type ShardingStrategy interface {
@@ -307,6 +311,8 @@ db.Where(`created_at > "2026-08-01"`)    // 不支持：SQL 内联日期字面�
 
 多个范围条件会按 `AND` 交集计算：下界取较晚时间，上界取较早时间；不会因范围分别写在多次 `Where` 调用中而退化为最近表扫描。
 
+明确指定完整时间范围时，会访问该范围内的全部分表，不受 `MaxScanTables` 截断；该配置只限制没有完整分表条件时的最近周期扫描。
+
 连续日期 `LIKE` 前缀同样会转换为半开时间范围，并与同一 `AND` 条件中的等值、`IN`、上下界取交集后路由。
 
 当范围交集为空，例如 `created_at >= start AND created_at < end` 且 `start >= end` 时，插件直接返回空结果，`Update` 和 `Delete` 的 `RowsAffected` 为 `0`，不会扫描任何真实分表。
@@ -354,6 +360,8 @@ err := db.Raw("SELECT * FROM user WHERE created_at = ?", createdAt).Scan(&users)
 Raw SQL 中的逻辑表名会通过 Vitess SQL AST 改写为真实分表名。
 
 Raw `SELECT` 只支持路由到一张真实分表；`IN`、范围等条件命中多张表时会返回 `gorm_sharding: raw SQL across shards is not supported`。Raw `UPDATE`、`DELETE` 支持单模型、单逻辑表命中多张真实分表：插件会基于同一份 SQL AST 逐表执行并累加 `RowsAffected`。调用方已开启事务时复用外层事务；未开启事务时插件创建内部事务，除 `1146 Table doesn't exist` 外任一分表失败会回滚已执行的分表写入。`1146` 缺失分表按空表跳过并清理缓存。命中多张分表的 Raw `UPDATE`、`DELETE` 不支持 `LIMIT`，会返回 `gorm_sharding: limit across shards is not supported`。Raw `UPDATE ... JOIN`、多表 `DELETE`、派生表写入会返回 `gorm_sharding: raw multi-table write is not supported`。子查询可以访问普通非分表表，但不能引用已注册的逻辑分表；插件不会递归改写子查询中的逻辑表名。未包含可识别分表字段的 Raw 写操作只会扫描最近 `MaxScanTables` 个时间周期内存在的分表，**不保证覆盖全部历史分表**；中间周期未建表时不会向更早周期补足扫描数量。需要处理完整历史数据时，必须提供可识别的分表字段时间条件。Raw `INSERT` 到逻辑分表名会直接报错，请使用 `Create`，避免历史时间数据被写到错误分表。
+
+缺表跳过只适用于元数据已确认不存在的目标分表。普通子查询表不存在，或者元数据读取失败、无法确认目标分表状态时，会保留原始错误。
 
 不要通过连接串的 `multiStatements=true` 拼接多条跨分表 SQL。Raw `UPDATE`、`DELETE` 的多分表执行由插件管理；跨分表读取请使用 `Find`。
 

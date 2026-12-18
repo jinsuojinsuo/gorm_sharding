@@ -29,6 +29,12 @@ type tableManager struct {
 	createGroup singleflight.Group
 }
 
+// shardCleanup 记录当前 Create 首次创建的当前周期分表，成功提交后再清理历史表。
+type shardCleanup struct {
+	cfg ShardingConfig
+	at  time.Time
+}
+
 // newTableManager 创建表管理器实例。
 func newTableManager(db *gorm.DB) *tableManager {
 	return &tableManager{ddlDB: db.Session(&gorm.Session{NewDB: true})}
@@ -86,6 +92,23 @@ func isMissingTableError(err error) bool {
 	return errors.As(err, &mysqlErr) && mysqlErr.Number == 1146
 }
 
+// isMissingTargetTable 只把已确认缺失的目标分表视为空表，保留子查询等其他表的错误。
+func (m *tableManager) isMissingTargetTable(db *gorm.DB, cfg ShardingConfig, table string, err error) bool {
+	if !isMissingTableError(err) {
+		return false
+	}
+	m.invalidate(cfg, table)
+	metadataDB := db.Session(&gorm.Session{NewDB: true})
+	metadataDB.Error = nil
+	var count int64
+	checkErr := metadataDB.Raw(
+		"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+		table,
+	).Scan(&count).Error
+	// 元数据读取失败时不能断言目标表缺失，必须让调用方保留原始写入错误。
+	return checkErr == nil && count == 0
+}
+
 // ensure 确保指定真实分表存在；开启 AutoCreateTable 时会用 GORM AutoMigrate 建表。
 func (m *tableManager) ensure(db *gorm.DB, model interface{}, cfg ShardingConfig, table string) error {
 	if !cfg.AutoCreateTable {
@@ -94,7 +117,9 @@ func (m *tableManager) ensure(db *gorm.DB, model interface{}, cfg ShardingConfig
 	if m.exists(db, table) {
 		return nil
 	}
-	createDB := db
+	// 首次 INSERT 的 1146 只属于原写入，不能带入独立建表会话阻止迁移。
+	createDB := db.Session(&gorm.Session{NewDB: true})
+	createDB.Error = nil
 	if hasActiveTransaction(db) {
 		// MySQL DDL 会隐式提交当前连接的事务。改用初始化时保存的非事务连接
 		// 创建物理表，随后仍由原事务重试 INSERT，因此 Rollback 只保留空表。
@@ -112,9 +137,16 @@ func (m *tableManager) ensure(db *gorm.DB, model interface{}, cfg ShardingConfig
 		m.clearTableListCache(cfg)
 		// 只在当前周期首次建表后清理。补写历史数据时不能以历史时间为窗口锚点删除较新分表。
 		now := cfg.shardTime(time.Now())
-		if !hasActiveTransaction(db) && cfg.MaxRetainTables > 0 && table == cfg.tableName(now) {
-			if err := m.cleanupExpiredTables(createDB, cfg, now); err != nil {
-				return nil, err
+		if cfg.MaxRetainTables > 0 && table == cfg.tableName(now) {
+			if value, ok := db.Get(cleanupKey); ok {
+				// 包括 GORM 默认事务和插件内部事务；清理不在业务事务连接上执行。
+				if cleanup, ok := value.(*shardCleanup); ok {
+					cleanup.at = now
+				}
+			} else if !hasActiveTransaction(db) {
+				if err := m.cleanupExpiredTables(createDB, cfg, now); err != nil {
+					return nil, err
+				}
 			}
 		}
 		return nil, nil

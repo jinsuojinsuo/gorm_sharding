@@ -396,7 +396,7 @@ func (p *Plugin) rewriteTableName(db *gorm.DB, table *sqlparser.TableName, stmt 
 // rawUpdateChangesShardingKey 判断 Raw UPDATE 的 SET 子句是否修改了分表字段。
 func rawUpdateChangesShardingKey(update *sqlparser.Update, key string) bool {
 	for _, assignment := range update.Exprs {
-		if assignment != nil && assignment.Name != nil && normalizeColumnName(assignment.Name.Name.String()) == normalizeColumnName(key) {
+		if assignment != nil && assignment.Name != nil && strings.EqualFold(normalizeColumnName(assignment.Name.Name.String()), normalizeColumnName(key)) {
 			return true
 		}
 	}

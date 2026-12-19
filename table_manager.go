@@ -45,7 +45,16 @@ func (m *tableManager) exists(db *gorm.DB, table string) bool {
 	if _, ok := m.seen.Load(table); ok {
 		return true
 	}
+	exists, err := queryTableExists(db, table)
+	if err != nil || !exists {
+		return false
+	}
+	m.seen.Store(table, struct{}{})
+	return true
+}
 
+// queryTableExists 严格区分“表不存在”和“无法读取元数据”。
+func queryTableExists(db *gorm.DB, table string) (bool, error) {
 	// 不使用 Migrator().HasTable：它内部通过 Raw(...).Row() 查询当前数据库，
 	// 会经过 Row 回调，在插件接管回调后无法安全嵌套。直接查询 information_schema
 	// 既能复用当前事务连接，也不会修改业务 Statement。
@@ -57,11 +66,7 @@ func (m *tableManager) exists(db *gorm.DB, table string) bool {
 		"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
 		table,
 	).Scan(&count).Error
-	if err != nil || count == 0 {
-		return false
-	}
-	m.seen.Store(table, struct{}{})
-	return true
+	return count > 0, err
 }
 
 // invalidate 删除指定真实分表的缓存；执行 SQL 时发现表被外部删除后调用。
@@ -71,7 +76,7 @@ func (m *tableManager) invalidate(cfg ShardingConfig, table string) {
 }
 
 // existingAfterMissing 在 SQL 返回 1146 后刷新候选表缓存，并返回仍然存在的真实分表。
-func (m *tableManager) existingAfterMissing(db *gorm.DB, cfg ShardingConfig, candidates []string) []string {
+func (m *tableManager) existingAfterMissing(db *gorm.DB, cfg ShardingConfig, candidates []string) ([]string, error) {
 	for _, table := range candidates {
 		m.seen.Delete(table)
 	}
@@ -79,11 +84,16 @@ func (m *tableManager) existingAfterMissing(db *gorm.DB, cfg ShardingConfig, can
 
 	existing := make([]string, 0, len(candidates))
 	for _, table := range candidates {
-		if m.exists(db, table) {
+		exists, err := queryTableExists(db, table)
+		if err != nil {
+			return nil, fmt.Errorf("gorm_sharding: refresh shard %s metadata err:%w", table, err)
+		}
+		if exists {
+			m.seen.Store(table, struct{}{})
 			existing = append(existing, table)
 		}
 	}
-	return existing
+	return existing, nil
 }
 
 // isMissingTableError 判断错误是否是 MySQL 1146 表不存在错误。
@@ -98,15 +108,9 @@ func (m *tableManager) isMissingTargetTable(db *gorm.DB, cfg ShardingConfig, tab
 		return false
 	}
 	m.invalidate(cfg, table)
-	metadataDB := db.Session(&gorm.Session{NewDB: true})
-	metadataDB.Error = nil
-	var count int64
-	checkErr := metadataDB.Raw(
-		"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
-		table,
-	).Scan(&count).Error
+	exists, checkErr := queryTableExists(db, table)
 	// 元数据读取失败时不能断言目标表缺失，必须让调用方保留原始写入错误。
-	return checkErr == nil && count == 0
+	return checkErr == nil && !exists
 }
 
 // ensure 确保指定真实分表存在；开启 AutoCreateTable 时会用 GORM AutoMigrate 建表。

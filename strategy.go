@@ -33,7 +33,10 @@ var (
 	// YearStrategy 按年分表，表名后缀格式为 2006。
 	YearStrategy = strategyFunc{
 		suffix: func(t time.Time) string { return t.Format("2006") },
-		prev:   func(t time.Time) time.Time { return t.AddDate(-1, 0, 0) },
+		// 使用周期内部的时间代表上一年，避开年初午夜的时区跳变。
+		prev: func(t time.Time) time.Time {
+			return time.Date(t.Year()-1, time.July, 1, 12, 0, 0, 0, t.Location())
+		},
 		parse: func(suffix string, location *time.Location) (time.Time, bool) {
 			return parseTimeSuffix("2006", suffix, location)
 		},
@@ -41,9 +44,9 @@ var (
 	// MonthStrategy 按月分表，表名后缀格式为 200601。
 	MonthStrategy = strategyFunc{
 		suffix: func(t time.Time) string { return t.Format("200601") },
-		// 先归一到当月第一天再减一个月，避免 3 月 29 日减一个月被 Go 规范化为 3 月 1 日。
+		// 月中正午既避开月末溢出，也避开月初午夜不存在导致的跨月归一化。
 		prev: func(t time.Time) time.Time {
-			return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location()).AddDate(0, -1, 0)
+			return time.Date(t.Year(), t.Month()-1, 15, 12, 0, 0, 0, t.Location())
 		},
 		parse: func(suffix string, location *time.Location) (time.Time, bool) {
 			return parseTimeSuffix("200601", suffix, location)
@@ -55,13 +58,24 @@ var (
 			year, week := t.ISOWeek()
 			return fmt.Sprintf("%04d_w%02d", year, week)
 		},
-		prev:  func(t time.Time) time.Time { return t.AddDate(0, 0, -7) },
+		prev: func(t time.Time) time.Time {
+			// 上周四正午始终位于上一个 ISO 周内，避免周初午夜跳变跨到更早一周。
+			weekday := (int(t.Weekday()) + 6) % 7
+			return time.Date(t.Year(), t.Month(), t.Day()-weekday-4, 12, 0, 0, 0, t.Location())
+		},
 		parse: parseISOWeekSuffix,
 	}
 	// DayStrategy 按日分表，表名后缀格式为 20060102。
 	DayStrategy = strategyFunc{
 		suffix: func(t time.Time) string { return t.Format("20060102") },
-		prev:   func(t time.Time) time.Time { return t.AddDate(0, 0, -1) },
+		prev: func(t time.Time) time.Time {
+			previous := time.Date(t.Year(), t.Month(), t.Day()-1, 12, 0, 0, 0, t.Location())
+			if previous.Format("20060102") == t.Format("20060102") {
+				// 跨日期变更线可能整日不存在；必须继续退回，不能停留在当前日。
+				previous = previous.Add(-24 * time.Hour)
+			}
+			return previous
+		},
 		parse: func(suffix string, location *time.Location) (time.Time, bool) {
 			return parseTimeSuffix("20060102", suffix, location)
 		},
@@ -82,8 +96,28 @@ func parseTimeSuffix(layout, suffix string, location *time.Location) (time.Time,
 		return time.Time{}, false
 	}
 	parsed, err := time.ParseInLocation(layout, suffix, location)
-	if err != nil || parsed.Format(layout) != suffix {
+	if err != nil {
 		return time.Time{}, false
+	}
+	if parsed.Format(layout) != suffix {
+		// 午夜被时区跳变跳过时，Go 可能归一化到前一天；转换点才是周期起点。
+		_, transition := parsed.ZoneBounds()
+		if transition.IsZero() || transition.Format(layout) != suffix {
+			return time.Time{}, false
+		}
+		parsed = transition
+	}
+	// 重复的本地午夜或小时需要取第一次出现的瞬间，不能漏掉回拨前的那一段。
+	zoneStart, _ := parsed.ZoneBounds()
+	if !zoneStart.IsZero() {
+		_, previousOffset := zoneStart.Add(-time.Nanosecond).Zone()
+		_, currentOffset := parsed.Zone()
+		if previousOffset > currentOffset {
+			earlier := parsed.Add(-time.Duration(previousOffset-currentOffset) * time.Second)
+			if earlier.Format(layout) == suffix {
+				parsed = earlier
+			}
+		}
 	}
 	return parsed, true
 }
@@ -99,12 +133,19 @@ func parseISOWeekSuffix(suffix string, location *time.Location) (time.Time, bool
 		return time.Time{}, false
 	}
 
-	janFourth := time.Date(year, time.January, 4, 0, 0, 0, 0, location)
+	// 先在 UTC 中确定公历日期，避免本地午夜跳变改变周一所属日期。
+	janFourth := time.Date(year, time.January, 4, 0, 0, 0, 0, time.UTC)
 	weekdayOffset := (int(janFourth.Weekday()) + 6) % 7
-	start := janFourth.AddDate(0, 0, -weekdayOffset+7*(week-1))
+	monday := janFourth.AddDate(0, 0, -weekdayOffset+7*(week-1))
+	start := time.Date(monday.Year(), monday.Month(), monday.Day(), 0, 0, 0, 0, location)
 	parsedYear, parsedWeek := start.ISOWeek()
 	if parsedYear != year || parsedWeek != week {
-		return time.Time{}, false
+		_, transition := start.ZoneBounds()
+		transitionYear, transitionWeek := transition.ISOWeek()
+		if transition.IsZero() || transitionYear != year || transitionWeek != week {
+			return time.Time{}, false
+		}
+		start = transition
 	}
 	return start, true
 }

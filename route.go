@@ -16,6 +16,37 @@ import (
 
 var inArgumentPattern = regexp.MustCompile(`(?i)\bin\s+\?`)
 
+// expandRoutingWhereExprs 使用 GORM 自身规则展开命名参数和 WHERE 包装，保留实际绑定语义。
+func expandRoutingWhereExprs(db *gorm.DB, exprs []clause.Expression) error {
+	for index, expression := range exprs {
+		switch expr := expression.(type) {
+		case clause.NamedExpr, clause.Where:
+			// 只在克隆的 Statement 上构建，避免临时 SQL 和变量污染业务语句。
+			building := db.Session(&gorm.Session{Initialized: true})
+			building.Statement.SQL.Reset()
+			building.Statement.Vars = nil
+			expr.Build(building.Statement)
+			if building.Error != nil {
+				return fmt.Errorf("gorm_sharding: expand routing condition err:%w", building.Error)
+			}
+			exprs[index] = clause.Expr{SQL: building.Statement.SQL.String(), Vars: building.Statement.Vars}
+		case clause.AndConditions:
+			if err := expandRoutingWhereExprs(db, expr.Exprs); err != nil {
+				return err
+			}
+		case clause.OrConditions:
+			if err := expandRoutingWhereExprs(db, expr.Exprs); err != nil {
+				return err
+			}
+		case clause.NotConditions:
+			if err := expandRoutingWhereExprs(db, expr.Exprs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // timeFromStatement 从当前 GORM Statement 中提取精确的分表时间。
 func timeFromStatement(db *gorm.DB, key string) (time.Time, bool) {
 	// Create/Save 场景优先从 struct 本身取分表字段，Where 条件作为查询和写操作路由来源。
@@ -70,8 +101,8 @@ func tablesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key string) 
 	if err != nil {
 		return nil, false, err
 	}
-	if tables, ok := tablesForShardingConditions(cfg, values, hasValues, rangeBounds, hasRange, likeBounds, hasLike); ok {
-		return tables, true, nil
+	if tables, ok, err := tablesForShardingConditions(cfg, values, hasValues, rangeBounds, hasRange, likeBounds, hasLike); ok || err != nil {
+		return tables, ok, err
 	}
 	// 所有分表字段条件已在预处理阶段完成校验。此处无法得出精确有限范围时，
 	// 交给调用方扫描最近周期；该降级行为由 MaxScanTables 限制并在文档中明确说明。
@@ -112,7 +143,7 @@ func splitWhereOrBranches(exprs []clause.Expression, topLevel bool) ([][]clause.
 }
 
 // tablesForShardingConditions 按 AND 语义合并精确时间、显式范围和 LIKE 前缀范围。
-func tablesForShardingConditions(cfg ShardingConfig, values []time.Time, hasValues bool, rangeBounds timeRangeBounds, hasRange bool, likeBounds timeRangeBounds, hasLike bool) ([]string, bool) {
+func tablesForShardingConditions(cfg ShardingConfig, values []time.Time, hasValues bool, rangeBounds timeRangeBounds, hasRange bool, likeBounds timeRangeBounds, hasLike bool) ([]string, bool, error) {
 	var bounds timeRangeBounds
 	hasBounds := false
 	if hasRange {
@@ -131,12 +162,13 @@ func tablesForShardingConditions(cfg ShardingConfig, values []time.Time, hasValu
 		if hasBounds {
 			values = filterTimesByBounds(values, bounds)
 		}
-		return tablesForTimes(cfg, values), true
+		return tablesForTimes(cfg, values), true, nil
 	}
 	if hasBounds {
-		return tablesForRangeBounds(cfg, bounds), true
+		tables, err := tablesForRangeBounds(cfg, bounds)
+		return tables, true, err
 	}
-	return nil, false
+	return nil, false, nil
 }
 
 // filterTimesByBounds 保留满足完整范围条件的精确时间值。
@@ -190,7 +222,7 @@ func normalizeShardingExprs(exprs []clause.Expression, cfg ShardingConfig, key s
 				if !ok {
 					return fmt.Errorf("gorm_sharding: unsupported sharding time LIKE pattern")
 				}
-				if _, _, err := parseShardingLikePrefix(pattern, cfg.Location); err != nil {
+				if _, _, err := parseShardingLikePrefix(pattern, cfg.likeTimeLocation()); err != nil {
 					return fmt.Errorf("gorm_sharding: invalid sharding time LIKE pattern err:%w", err)
 				}
 			}
@@ -308,7 +340,7 @@ func normalizeVitessShardingExpr(expr sqlparser.Expr, vars []interface{}, cfg Sh
 			if err != nil {
 				return err
 			}
-			_, _, err = parseShardingLikePrefix(pattern, cfg.Location)
+			_, _, err = parseShardingLikePrefix(pattern, cfg.likeTimeLocation())
 			return err
 		default:
 			return fmt.Errorf("gorm_sharding: unsupported sharding time expression")
@@ -360,7 +392,7 @@ func likeRangeBoundsFromExpression(expr clause.Expression, cfg ShardingConfig, k
 		if !ok {
 			return timeRangeBounds{}, false, fmt.Errorf("gorm_sharding: unsupported sharding time LIKE pattern")
 		}
-		start, end, err := parseShardingLikePrefix(pattern, cfg.Location)
+		start, end, err := parseShardingLikePrefix(pattern, cfg.likeTimeLocation())
 		if err != nil {
 			return timeRangeBounds{}, false, fmt.Errorf("gorm_sharding: invalid sharding time LIKE pattern err:%w", err)
 		}
@@ -754,8 +786,8 @@ func rawStatementTables(stmt sqlparser.Statement, vars []interface{}, cfg Shardi
 	if hasRange && (rangeBounds.start.IsZero() || rangeBounds.end.IsZero()) {
 		hasRange = false
 	}
-	if tables, ok := tablesForShardingConditions(cfg, values, hasValues, rangeBounds, hasRange, likeBounds, hasLike); ok {
-		return tables, true, nil
+	if tables, ok, err := tablesForShardingConditions(cfg, values, hasValues, rangeBounds, hasRange, likeBounds, hasLike); ok || err != nil {
+		return tables, ok, err
 	}
 	// normalizeVitessShardingExpr 已拒绝非法或无法解释的分表字段表达式。
 	// 合法但无法精确路由的条件由调用方退化为最近周期扫描。
@@ -950,7 +982,7 @@ func likeRangeBoundsFromVitessExpr(expr sqlparser.Expr, vars []interface{}, cfg 
 		if err != nil {
 			return timeRangeBounds{}, false, err
 		}
-		start, end, err := parseShardingLikePrefix(pattern, cfg.Location)
+		start, end, err := parseShardingLikePrefix(pattern, cfg.likeTimeLocation())
 		if err != nil {
 			return timeRangeBounds{}, false, err
 		}
@@ -1148,7 +1180,8 @@ func columnMatches(column interface{}, key string) bool {
 
 // scopedColumnMatches 允许未限定列和当前表别名，不把其他表的同名列当作分表字段。
 func scopedColumnMatches(name, table, key string) bool {
-	if normalizeColumnName(name) != normalizeColumnName(key) {
+	// MySQL 列名不区分大小写；表名和别名仍按各自作用域精确匹配。
+	if !strings.EqualFold(normalizeColumnName(name), normalizeColumnName(key)) {
 		return false
 	}
 	owner := columnQualifier(key)
@@ -1230,11 +1263,11 @@ func columnCandidates(key string) []string {
 }
 
 // tablesForRangeBounds 返回显式时间范围内的全部真实分表。
-func tablesForRangeBounds(cfg ShardingConfig, bounds timeRangeBounds) []string {
+func tablesForRangeBounds(cfg ShardingConfig, bounds timeRangeBounds) ([]string, error) {
 	start, end := cfg.shardTime(bounds.start), cfg.shardTime(bounds.end)
 	if end.Before(start) || (end.Equal(start) && (bounds.startExclusive || bounds.endExclusive)) {
 		// 原始 WHERE 条件必定为空集，不能交换边界后扫描无关的历史分表。
-		return nil
+		return nil, nil
 	}
 	if bounds.endExclusive && cfg.tableName(end) != cfg.tableName(end.Add(-time.Nanosecond)) {
 		// 上界恰好位于下一个分片起点时，该分片不属于 [start, end)。
@@ -1242,7 +1275,7 @@ func tablesForRangeBounds(cfg ShardingConfig, bounds timeRangeBounds) []string {
 	}
 	if end.Before(start) {
 		// 排他上界跨越分片边界时会回退一个纳秒；回退后也可能形成空集。
-		return nil
+		return nil, nil
 	}
 	out := make([]string, 0)
 	seen := make(map[string]struct{})
@@ -1260,7 +1293,12 @@ func tablesForRangeBounds(cfg ShardingConfig, bounds timeRangeBounds) []string {
 			break
 		}
 		// 从结束时间往前推，直到起始周期；策略负责返回前一个周期。
-		cursor = cfg.Strategy.Prev(cursor)
+		previous := cfg.Strategy.Prev(cursor)
+		if !previous.Before(cursor) {
+			// 自定义策略必须让时间严格递减，否则显式范围可能永远无法结束。
+			return nil, fmt.Errorf("gorm_sharding: strategy Prev must return an earlier time")
+		}
+		cursor = previous
 	}
-	return out
+	return out, nil
 }

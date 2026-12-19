@@ -140,14 +140,14 @@ func shardingKeyOmitted(db *gorm.DB, omits []string, key string) bool {
 
 // statementFieldMatches 同时识别 GORM 支持的 Go 字段名和数据库列名。
 func statementFieldMatches(db *gorm.DB, name, key string) bool {
-	if normalizeColumnName(name) == normalizeColumnName(key) {
+	if strings.EqualFold(normalizeColumnName(name), normalizeColumnName(key)) {
 		return true
 	}
 	if db.Statement.Schema == nil {
 		return false
 	}
 	field := db.Statement.Schema.LookUpField(normalizeColumnName(name))
-	return field != nil && normalizeColumnName(field.DBName) == normalizeColumnName(key)
+	return field != nil && strings.EqualFold(normalizeColumnName(field.DBName), normalizeColumnName(key))
 }
 
 // primaryKeyWriteWithoutShardingKey 判断按主键写入是否缺少完整分表定位信息。
@@ -267,6 +267,30 @@ func exprsReferencePrimaryColumn(exprs []clause.Expression, column string) bool 
 			if primaryConditionColumnMatches(condition.Column, column) {
 				return true
 			}
+		case clause.Neq:
+			if primaryConditionColumnMatches(condition.Column, column) {
+				return true
+			}
+		case clause.Gt:
+			if primaryConditionColumnMatches(condition.Column, column) {
+				return true
+			}
+		case clause.Gte:
+			if primaryConditionColumnMatches(condition.Column, column) {
+				return true
+			}
+		case clause.Lt:
+			if primaryConditionColumnMatches(condition.Column, column) {
+				return true
+			}
+		case clause.Lte:
+			if primaryConditionColumnMatches(condition.Column, column) {
+				return true
+			}
+		case clause.Like:
+			if primaryConditionColumnMatches(condition.Column, column) {
+				return true
+			}
 		case clause.AndConditions:
 			if exprsReferencePrimaryColumn(condition.Exprs, column) {
 				return true
@@ -310,7 +334,7 @@ func sqlExprReferencesColumn(sql, column string) bool {
 			return false, nil
 		}
 		name, ok := node.(*sqlparser.ColName)
-		if ok && normalizeColumnName(name.Name.String()) == normalizeColumnName(column) {
+		if ok && strings.EqualFold(normalizeColumnName(name.Name.String()), normalizeColumnName(column)) {
 			found = true
 			return false, nil
 		}

@@ -48,7 +48,10 @@ func (p *Plugin) executeCombined(db *gorm.DB, cfg ShardingConfig, tables []strin
 	}
 
 	// 遵循“先执行 SQL”的策略：只有 MySQL 返回 1146 后才读取元数据并剔除已不存在的分表。
-	retryTables := p.manager.existingAfterMissing(db, cfg, tables)
+	retryTables, refreshErr := p.manager.existingAfterMissing(db, cfg, tables)
+	if refreshErr != nil {
+		return refreshErr
+	}
 	if len(retryTables) == len(tables) {
 		return err
 	}
@@ -174,7 +177,32 @@ func canPushDownDetailLimit(db *gorm.DB, selectStmt *sqlparser.Select) bool {
 	if selectStmt.GroupBy != nil && len(selectStmt.GroupBy.Exprs) > 0 {
 		return false
 	}
-	return selectStmt.Having == nil
+	if selectStmt.Having != nil {
+		return false
+	}
+	aliases := make(map[string]bool)
+	for _, expression := range selectStmt.SelectExprs.Exprs {
+		if selected, ok := expression.(*sqlparser.AliasedExpr); ok && !selected.As.IsEmpty() {
+			aliases[strings.ToLower(selected.As.String())] = true
+		}
+	}
+	for _, order := range selectStmt.OrderBy {
+		// 内层 SELECT * 的列位置和投影别名与外层不同，不能据此截断原始行。
+		if value, ok := order.Expr.(*sqlparser.Literal); ok && value.Type == sqlparser.IntVal {
+			return false
+		}
+		usesAlias := false
+		_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+			if column, ok := node.(*sqlparser.ColName); ok && aliases[strings.ToLower(column.Name.String())] {
+				usesAlias = true
+			}
+			return !usesAlias, nil
+		}, order.Expr)
+		if usesAlias {
+			return false
+		}
+	}
+	return true
 }
 
 // statementLimit 读取 GORM 当前查询的分页参数。
@@ -193,8 +221,15 @@ func statementLimit(db *gorm.DB) (limit, offset int, ok bool) {
 // isAggregateQuery 判断当前 GORM 查询是否包含需要在全部分表上计算的常用聚合函数。
 func isAggregateQuery(db *gorm.DB) bool {
 	if selectClause, ok := db.Statement.Clauses["SELECT"]; ok {
-		if expression, ok := selectClause.Expression.(clause.Expr); ok && containsAggregate(expression.SQL) {
-			return true
+		if selectClause.Expression != nil {
+			// SELECT 可以由组合或自定义构建器生成，必须识别实际投影中的聚合。
+			building := db.Session(&gorm.Session{Initialized: true})
+			building.Statement.SQL.Reset()
+			building.Statement.Vars = nil
+			selectClause.Expression.Build(building.Statement)
+			if containsAggregate(building.Statement.SQL.String()) {
+				return true
+			}
 		}
 	}
 	for _, selectExpr := range db.Statement.Selects {
@@ -251,6 +286,12 @@ func setSelectTable(selectStmt *sqlparser.Select, table string) {
 // removeTableQualifiers 删除外层表达式中原始逻辑表限定名，使其引用派生表列。
 func removeTableQualifiers(selectStmt *sqlparser.Select) *sqlparser.Select {
 	rewritten := sqlparser.CopyOnRewrite(selectStmt, nil, func(cursor *sqlparser.CopyOnWriteCursor) {
+		if star, ok := cursor.Node().(*sqlparser.StarExpr); ok && !star.TableName.IsEmpty() {
+			copy := *star
+			copy.TableName = sqlparser.TableName{}
+			cursor.Replace(&copy)
+			return
+		}
 		column, ok := cursor.Node().(*sqlparser.ColName)
 		if !ok || column.Qualifier.Name.String() == "" {
 			return

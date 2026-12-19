@@ -71,6 +71,7 @@ func openBugLiveConfiguredDB(t *testing.T, model interface{}, cfg sharding.Shard
 	naming := schema.NamingStrategy{TablePrefix: prefix}
 	db, err := gorm.Open(mysql.New(mysql.Config{
 		Conn:          pool,
+		DSNConfig:     raw.Dialector.(*mysql.Dialector).DSNConfig,
 		ServerVersion: raw.Dialector.(*mysql.Dialector).ServerVersion,
 	}), &gorm.Config{NamingStrategy: naming, Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {

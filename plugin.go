@@ -3,9 +3,11 @@ package gorm_sharding
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
+	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
@@ -70,6 +72,12 @@ func (p *Plugin) Initialize(db *gorm.DB) error {
 	defer p.initMu.Unlock()
 	if p.initialized {
 		return fmt.Errorf("gorm_sharding: plugin has already been initialized")
+	}
+	if dialector, ok := db.Dialector.(*mysql.Dialector); ok && dialector.DSNConfig != nil {
+		for prefix, cfg := range p.configs {
+			cfg.likeLocation = dialector.DSNConfig.Loc
+			p.configs[prefix] = cfg
+		}
 	}
 	p.manager = newTableManager(db)
 
@@ -168,6 +176,19 @@ func (p *Plugin) configFor(db *gorm.DB) (ShardingConfig, bool, error) {
 		if err := validateShardingKey(db.Statement.Schema, cfg); err != nil {
 			return ShardingConfig{}, true, err
 		}
+		if where, ok := db.Statement.Clauses["WHERE"].Expression.(clause.Where); ok {
+			where.Exprs = cloneRoutingExprs(where.Exprs)
+			condition := db.Statement.Clauses["WHERE"]
+			condition.Expression = where
+			db.Statement.Clauses["WHERE"] = condition
+			if err := expandRoutingWhereExprs(db, where.Exprs); err != nil {
+				return ShardingConfig{}, true, err
+			}
+			// 实体字段只能决定路由，不能跳过 WHERE 中分表时间的校验和归一化。
+			if err := normalizeShardingExprs(where.Exprs, cfg, qualifiedShardingKey(db, cfg)); err != nil {
+				return ShardingConfig{}, true, err
+			}
+		}
 		return cfg, true, nil
 	}
 	return ShardingConfig{}, false, nil
@@ -184,6 +205,10 @@ func validateShardingKey(parsed *schema.Schema, cfg ShardingConfig) error {
 
 // create 处理插入路由、自动建表和批量插入分组。
 func (p *Plugin) create(db *gorm.DB) {
+	// 前置 Hook 或事务开启失败后必须停止，不能把已有的 1146 当作本次 INSERT 缺表重试。
+	if db.Error != nil {
+		return
+	}
 	cfg, ok, err := p.configFor(db)
 	if err != nil {
 		db.AddError(err)
@@ -284,6 +309,8 @@ func (p *Plugin) createShardValues(db *gorm.DB, cfg ShardingConfig, table string
 	create := func() *gorm.DB {
 		tx := db.Session(&gorm.Session{NewDB: true, SkipHooks: true}).Table(table)
 		copyCreateState(tx, db)
+		// 关联由最外层回调在父记录 ID 回填后保存；内部拆表不能重复保存或跳过子表路由。
+		tx.Statement.Omits = append(tx.Statement.Omits, clause.Associations)
 		tx = tx.Set(skipKey, true)
 		return createShardValues(tx, values)
 	}
@@ -311,6 +338,9 @@ func createShardValues(db *gorm.DB, values interface{}) *gorm.DB {
 
 // query 处理查询路由，单表交给 GORM，跨表逐表查询并合并结果。
 func (p *Plugin) query(db *gorm.DB) {
+	if db.Error != nil {
+		return
+	}
 	if db.Statement.SQL.Len() > 0 {
 		// db.Raw(...).Scan(...) 已经提前写好了 SQL，它走 Query 回调而不是 RawExec 回调。
 		// 这里先尝试 AST 改写逻辑表名，再交给 GORM 原始 query 回调执行和扫描结果。
@@ -385,6 +415,9 @@ func (p *Plugin) delete(db *gorm.DB) {
 
 // execUpdateAcrossTables 执行 Update 的单表路由或多表扫描逻辑。
 func (p *Plugin) execUpdateAcrossTables(db *gorm.DB) {
+	if db.Error != nil {
+		return
+	}
 	cfg, ok, err := p.configFor(db)
 	if err != nil {
 		db.AddError(err)
@@ -513,6 +546,9 @@ func (p *Plugin) execUpdateGroups(db *gorm.DB, cfg ShardingConfig, groups map[st
 
 // execDeleteAcrossTables 执行 Delete 的单表路由或多表扫描逻辑。
 func (p *Plugin) execDeleteAcrossTables(db *gorm.DB) {
+	if db.Error != nil {
+		return
+	}
 	cfg, ok, err := p.configFor(db)
 	if err != nil {
 		db.AddError(err)
@@ -627,6 +663,9 @@ func (p *Plugin) execDeleteGroups(db *gorm.DB, cfg ShardingConfig, groups map[st
 
 // raw 处理 GORM Raw/Exec SQL 的表名 AST 改写并执行原始 Raw 回调。
 func (p *Plugin) raw(db *gorm.DB) {
+	if db.Error != nil {
+		return
+	}
 	if handled, err := p.executeRawWriteAcrossShards(db); handled {
 		if err != nil {
 			db.AddError(err)
@@ -647,6 +686,9 @@ func (p *Plugin) raw(db *gorm.DB) {
 
 // row 处理 db.Raw(...).Scan/Rows/Row 这类走 Row 回调的 SQL 改写。
 func (p *Plugin) row(db *gorm.DB) {
+	if db.Error != nil {
+		return
+	}
 	if db.Statement.SQL.Len() > 0 {
 		sql, ok, err := p.rewriteRawSQL(db)
 		if err != nil {
@@ -703,8 +745,18 @@ func (p *Plugin) row(db *gorm.DB) {
 // executeEmptyRead 使用恒为空的结果集完成 Query 或 Row 回调，保持 Find、Scan、Row 的空结果语义。
 func (p *Plugin) executeEmptyRead(db *gorm.DB, execute func(*gorm.DB)) {
 	db.Statement.SQL.Reset()
-	db.Statement.SQL.WriteString("SELECT 1 AS gorm_sharding_empty FROM DUAL WHERE 1 = 0")
 	db.Statement.Vars = nil
+	if isAggregateQuery(db) && db.Statement.Schema != nil {
+		// 空输入的 COUNT、SUM、HAVING 仍需交给 MySQL 计算，不能直接返回零行。
+		columns := make([]string, 0, len(db.Statement.Schema.DBNames))
+		for _, column := range db.Statement.Schema.DBNames {
+			columns = append(columns, "NULL AS "+quoteMySQLIdentifier(column))
+		}
+		db.Statement.TableExpr = &clause.Expr{SQL: "(SELECT " + strings.Join(columns, ", ") +
+			" FROM DUAL WHERE 1 = 0) AS " + quoteMySQLIdentifier(db.Statement.Table)}
+	} else {
+		db.Statement.SQL.WriteString("SELECT 1 AS gorm_sharding_empty FROM DUAL WHERE 1 = 0")
+	}
 	execute(db)
 }
 
@@ -735,7 +787,10 @@ func (p *Plugin) executeEmptyRowRead(db *gorm.DB, cfg ShardingConfig) error {
 	}
 
 	// 元数据查询与执行之间表可能被外部删除。清理缓存后只重试一次，仍不存在则明确报错。
-	retryTables := p.manager.existingAfterMissing(db, cfg, tables)
+	retryTables, refreshErr := p.manager.existingAfterMissing(db, cfg, tables)
+	if refreshErr != nil {
+		return refreshErr
+	}
 	if len(retryTables) == 0 {
 		return fmt.Errorf("gorm_sharding: empty Rows requires an existing shard")
 	}

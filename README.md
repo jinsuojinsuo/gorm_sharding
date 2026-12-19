@@ -120,6 +120,8 @@ type ShardingConfig struct {
 
 `Location` 必须显式配置，插件会在所有表名计算、范围路由、最近周期扫描和自动清理时将时间转换到该时区。相同时间点使用 UTC 与 `Asia/Shanghai` 可能属于不同日期或小时分表，业务进程必须为同一逻辑表使用同一 `Location`。
 
+内置策略处理午夜跳变和整日跳过等时区边界，避免漏掉上一周期；解析周期起点时取该周期第一个有效瞬间。自定义策略的 `Prev` 必须严格返回更早的时间，范围路由遇到不前进的策略会返回错误，避免无限循环。
+
 ### 自动清理历史分表
 
 `MaxRetainTables` 按时间窗口而非实际已建表数量计算。设为 `N` 后，插件在创建当前周期的新分表并成功完成写入后，保留当前周期及此前连续 `N-1` 个周期，并删除窗口外可识别的同前缀分表。例如按月分表且 `MaxRetainTables: 3`，在 2026 年 8 月创建新分表后保留 `202606`、`202607`、`202608`，删除更早月份的表；中间某月未建表也计入窗口。
@@ -214,7 +216,9 @@ err := db.Where("name = ?", "alice").Find(&users).Error
 
 跨分表 `Count`、`COUNT(DISTINCT ...)`、`SUM`、`MIN`、`MAX`、`AVG`、`Group By`、`Having` 会由 MySQL 执行全局查询：插件使用 `UNION ALL` 合并各真实分表的原始行，再在外层保留原始 SQL 的 `SELECT`、聚合、分组、排序和分页。
 
-其他由 SQL AST 识别的聚合函数，例如 `GROUP_CONCAT`，也使用完整原始行集聚合；外层分页不会提前截断各分表的聚合输入。
+其他由 SQL AST 识别的聚合函数，例如 `GROUP_CONCAT`，也使用完整原始行集聚合；通过 `clause.Select` 组合构建器生成的聚合同样适用，外层分页不会提前截断各分表的聚合输入。
+
+明细分页按投影别名或列序号排序时，只在外层排序和分页，避免内层 `SELECT *` 的列顺序或别名改变结果。无输入行的聚合 `Find` 仍由 MySQL 计算，例如 `COUNT(*)` 返回一行 `0`；带 `GROUP BY` 或 `HAVING` 时继续保留原 SQL 的结果语义。
 
 跨分表普通 GORM 查询不支持子查询，包括相关子查询、`EXISTS` 和派生表；会返回 `gorm_sharding: subquery across shards is not supported`。单分表查询不受此限制。
 
@@ -303,6 +307,8 @@ db.Where(clause.Like{Column: "created_at", Value: "2026-08-04%"})
 
 链式 `Where(...).Or(...)` 按 OR 合并各分支，保留 SQL 的 AND 优先级。带表限定名的条件只会把当前逻辑表或其别名的时间字段用于路由；JOIN 表或普通子查询的同名字段不会被当作主表分表字段。
 
+支持 `Where("created_at = @at", map[string]interface{}{"at": createdAt})` 等 GORM 命名参数，也支持标准条件表达式的指针和嵌套 `clause.Where`。列名按 MySQL 规则不区分大小写，表名和别名仍保留各自的作用域规则。参数归一化使用当前语句的独立条件副本，不修改调用方持有的条件；并发复用查询时仍须按 GORM 要求使用独立 Session 和结果对象。
+
 分表字段模型值仍必须是 `time.Time`。`Where`、`clause` 和 Raw SQL 的 `ShardingKey` 绑定参数支持 `time.Time`、RFC3339 字符串，以及 `2006-01-02`、`2006/01/02`、`2006-01-02 15:04:05`、`2006/01/02 15:04:05`、`2006-01-02T15:04:05`。无时区字符串按 `Location` 解释；RFC3339 字符串按自身偏移量解析后转换到 `Location`。
 
 ```go
@@ -311,6 +317,8 @@ db.Where(`created_at > "2026-08-01"`)    // 不支持：SQL 内联日期字面�
 ```
 
 `LIKE` 仅支持连续日期前缀：`2026%`、`2026-08%`、`2026-08-04%`、`2026-08-04 10%`。其他通配形式、SQL 内联日期字面量和无法解释的分表字段表达式会返回错误。
+
+`LIKE` 比较数据库里的时间文本，因此前缀按 MySQL 驱动 `DSNConfig.Loc` 解释，再转换到分表时区计算目标表；夏令时回拨的重复小时会覆盖两段实际时间。使用 `mysql.Open(dsn)` 时可自动读取该配置。使用自建连接池时，请在 `mysql.Config` 中一并提供实际的 `DSNConfig`；未提供时，插件只能按 `Location` 解释前缀，此时必须确保连接池的时间编码时区与 `Location` 一致。
 
 如果条件里无法解析出分表字段，插件会退化为扫描最近 `MaxScanTables` 个时间周期内存在的真实分表；中间周期未建表时，不会向更早周期补足扫描数量。
 
@@ -331,6 +339,10 @@ db.Where(`created_at > "2026-08-01"`)    // 不支持：SQL 内联日期字面�
 多分表 `Create`、`Update`、`Delete` 会复用外层事务；没有外层事务时，即使配置了 `SkipDefaultTransaction`，插件也会创建内部事务，避免部分分表写入成功。
 
 内部拆表写入不会重复触发业务 Hook；更新字段仍由 GORM 计算，保留自动更新时间及 `Select`、`Omit`、`UpdateColumn` 的原生行为。局部更新结构体和嵌入模型字段按各自 Schema 的完整字段路径处理。
+
+前置 Hook 或事务开启失败后，插件立即保留错误并停止处理；只有本次目标 SQL 执行后返回的缺表错误才允许触发恢复，业务 Hook 返回的同类 MySQL 错误不会被当作自动建表信号。
+
+创建和更新的关联保存由外层 GORM 回调统一执行，内部拆表只写入本模型；父记录 ID 回填后，关联实体按自己的分表时间继续路由。关联跨分表定位仍需业务提供足够的分表信息，不能将某张物理表的自增 ID 当作全局唯一关联键。
 
 主键保护也适用于复合主键。分表时间字段若配置为自动更新时间，隐式更新时间和显式 `SET` 都不能绕过禁止修改分表时间的限制；需通过 `Omit` 明确排除该字段后再更新其他字段。声明为仅创建可写的分表字段不会阻止其他字段更新。
 
@@ -441,7 +453,7 @@ go test bug_repro_test.go review_regression_test.go -count=1 -race
 2. 分表字段模型值必须是 `time.Time`，数据库字段建议使用 `DATETIME` 或 `TIMESTAMP`；查询绑定参数支持本文列出的日期字符串。
 3. 不支持 int 时间戳、SQL 内联日期字面量和无法解释的 SQL 表达式计算分表字段。
 4. 跨分表 Join 不支持。
-5. 单模型、单逻辑表的跨分表 `Order`、`Offset`、`Limit`、`Distinct`、聚合、`Group By`、`Having` 已支持：由 MySQL 在合并后的原始行集上统一执行，以保持单表 SQL 语义。为减少每张表读取量，明细分页会在每张分表先执行相同排序并取 `offset + limit` 行；`FOR UPDATE`、`FOR SHARE` 等锁定查询不支持跨分表，会返回 `gorm_sharding: locking across shards is not supported`。
+5. 单模型、单逻辑表的跨分表 `Order`、`Offset`、`Limit`、`Distinct`、聚合、`Group By`、`Having` 已支持：由 MySQL 在合并后的原始行集上统一执行，以保持单表 SQL 语义。为减少读取量，能够安全下推的明细分页会在各分表先执行相同排序并取 `offset + limit` 行；按投影别名或列序号排序时保留完整输入。`FOR UPDATE`、`FOR SHARE` 等锁定查询不支持跨分表，会返回 `gorm_sharding: locking across shards is not supported`。
 6. 跨分表查询不支持 Join、`Preload`，也不支持在 `Group`、`Order`、`Select`、`Having` 中手写逻辑表限定名，例如 `user.score`；应使用 `score`。
 8. Raw `SELECT` 只支持单个真实分表；Raw `UPDATE`、`DELETE` 支持多分表循环执行。复杂 Join 仍不支持。
 9. Raw SQL 的子查询可访问普通非分表表，但不能引用已注册的逻辑分表。跨分表普通 GORM 查询不支持任何子查询，包括相关子查询、`EXISTS` 和派生表；单分表 GORM 查询不受此限制。

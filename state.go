@@ -1,6 +1,8 @@
 package gorm_sharding
 
 import (
+	"reflect"
+
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -26,6 +28,15 @@ func copyQueryState(dst, src *gorm.DB) {
 func copyWriteState(dst, src *gorm.DB) {
 	copyQueryState(dst, src)
 	dst.Statement.Dest = src.Statement.Dest
+	// 关联回调已由外层操作负责，内部每个分表只执行本模型的写入。
+	dst.Statement.Omits = append(dst.Statement.Omits, clause.Associations)
+	// 保留完整的表来源，避免带点号的别名在内部 Table() 调用中被拆成库名和表名。
+	dst.Statement.Table = src.Statement.Table
+	if src.Statement.TableExpr != nil {
+		expression := *src.Statement.TableExpr
+		expression.Vars = append([]interface{}(nil), expression.Vars...)
+		dst.Statement.TableExpr = &expression
+	}
 }
 
 // copyCreateState 复制跨分表内部插入需要保留的用户配置。
@@ -42,6 +53,39 @@ func cloneStatementClauses(source map[string]clause.Clause) map[string]clause.Cl
 	cloned := make(map[string]clause.Clause, len(source))
 	for name, value := range source {
 		cloned[name] = value
+	}
+	return cloned
+}
+
+// cloneRoutingExprs 复制路由会改写的条件容器，保护可复用查询及调用方传入的参数。
+func cloneRoutingExprs(source []clause.Expression) []clause.Expression {
+	cloned := make([]clause.Expression, len(source))
+	for index, expression := range source {
+		// 值接收器的标准 GORM 表达式也允许以指针传入，复制时统一取其值。
+		value := reflect.ValueOf(expression)
+		if value.IsValid() && value.Kind() == reflect.Ptr && !value.IsNil() {
+			if unwrapped, ok := value.Elem().Interface().(clause.Expression); ok {
+				expression = unwrapped
+			}
+		}
+		switch condition := expression.(type) {
+		case clause.Expr:
+			condition.Vars = append([]interface{}(nil), condition.Vars...)
+			expression = condition
+		case clause.AndConditions:
+			condition.Exprs = cloneRoutingExprs(condition.Exprs)
+			expression = condition
+		case clause.OrConditions:
+			condition.Exprs = cloneRoutingExprs(condition.Exprs)
+			expression = condition
+		case clause.NotConditions:
+			condition.Exprs = cloneRoutingExprs(condition.Exprs)
+			expression = condition
+		case clause.Where:
+			condition.Exprs = cloneRoutingExprs(condition.Exprs)
+			expression = condition
+		}
+		cloned[index] = expression
 	}
 	return cloned
 }

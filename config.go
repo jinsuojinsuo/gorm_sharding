@@ -47,6 +47,16 @@ type ShardingConfig struct {
 
 	// AutoMigrate 控制调用插件 AutoMigrate 时是否迁移该模型的历史分表。
 	AutoMigrate bool
+
+	// LIKE 比较连接编码后的时间文本，使用驱动提供的连接时区解释日期前缀。
+	likeLocation *time.Location
+}
+
+func (c ShardingConfig) likeTimeLocation() *time.Location {
+	if c.likeLocation != nil {
+		return c.likeLocation
+	}
+	return c.Location
 }
 
 // validate 校验分表配置是否具备运行所需的必要参数。

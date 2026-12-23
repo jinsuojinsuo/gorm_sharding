@@ -189,6 +189,8 @@ err = db.Session(&gorm.Session{CreateBatchSize: 1000}).Create(&users).Error
 4. 分表字段必须能从每条记录中取到 `time.Time` 值，否则会返回错误。
 5. `Create` 不能通过 `Select`、`Omit` 或模型字段权限省略分表字段；`OnConflict` 也不能更新分表字段。操作会返回错误，避免记录时间与物理分表不一致。支持本逻辑表的限定字段选择及 `表名.*`，切换物理表后仍保留这些实际插入列。
 
+冲突更新必须使用可检查的标准 `clause.OnConflict`；自定义冲突 SQL 构建器会被拒绝。即使设置 `DoNothing`，显式赋值也仍按 MySQL 方言的实际行为检查，不能借此修改分表时间。
+
 ### 精确查询
 
 ```go

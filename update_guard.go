@@ -108,9 +108,11 @@ func createUpdatesShardingKey(db *gorm.DB, cfg ShardingConfig) bool {
 		return false
 	}
 	conflict, ok := clauseValue.Expression.(clause.OnConflict)
-	if !ok || conflict.DoNothing {
-		return false
+	if !ok {
+		// 无法检查的自定义冲突构建器不能证明分表时间未被修改，必须拒绝。
+		return true
 	}
+	// MySQL 方言仍可能执行 DoNothing 中的显式赋值，不能据此跳过保护。
 	if conflict.UpdateAll {
 		return true
 	}

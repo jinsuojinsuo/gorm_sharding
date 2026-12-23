@@ -18,6 +18,24 @@ type createValueGroup struct {
 	sourceIndexes []int
 }
 
+// unqualifyCreateColumns 在切换物理表前保留本表字段选择；限定通配符只展开数据库列，不能扩大关联选择。
+func unqualifyCreateColumns(db *gorm.DB, columns []string) []string {
+	var selected []string
+	for _, column := range columns {
+		if columnQualifier(column) != db.Statement.Table {
+			selected = append(selected, column)
+			continue
+		}
+		name := normalizeColumnName(column)
+		if name == "*" {
+			selected = append(selected, db.Statement.Schema.DBNames...)
+		} else {
+			selected = append(selected, name)
+		}
+	}
+	return selected
+}
+
 // groupCreateValues 按分表字段把 Create 的单条或批量数据分组到目标真实表。
 func (p *Plugin) groupCreateValues(db *gorm.DB, cfg ShardingConfig) (map[string]createValueGroup, error) {
 	now := time.Now()

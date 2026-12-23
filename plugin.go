@@ -122,6 +122,13 @@ func (p *Plugin) AutoMigrate(db *gorm.DB, models ...interface{}) error {
 	if !initialized || p.manager == nil {
 		return fmt.Errorf("gorm_sharding: plugin must be initialized before AutoMigrate")
 	}
+	if db == nil || db.Config == nil {
+		return fmt.Errorf("gorm_sharding: database is nil")
+	}
+	// 失败的事务或前置操作不能通过迁移会话重置错误后继续执行 DDL。
+	if db.Error != nil {
+		return db.Error
+	}
 
 	for _, model := range models {
 		parsed, err := schema.Parse(model, &sync.Map{}, db.Config.NamingStrategy)
@@ -226,6 +233,8 @@ func (p *Plugin) create(db *gorm.DB) {
 		db.AddError(fmt.Errorf("gorm_sharding: updating sharding key %s is not supported", cfg.ShardingKey))
 		return
 	}
+	db.Statement.Selects = unqualifyCreateColumns(db, db.Statement.Selects)
+	db.Statement.Omits = unqualifyCreateColumns(db, db.Statement.Omits)
 	// 内部批量写入共享这个待清理对象，由最外层 Create 在成功提交后统一处理。
 	db.Statement.Settings.Store(cleanupKey, &shardCleanup{cfg: cfg})
 

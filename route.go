@@ -19,30 +19,29 @@ var inArgumentPattern = regexp.MustCompile(`(?i)\bin\s+\?`)
 // expandRoutingWhereExprs 使用 GORM 自身规则展开命名参数和 WHERE 包装，保留实际绑定语义。
 func expandRoutingWhereExprs(db *gorm.DB, exprs []clause.Expression) error {
 	for index, expression := range exprs {
-		switch expr := expression.(type) {
-		case clause.NamedExpr, clause.Where:
-			// 只在克隆的 Statement 上构建，避免临时 SQL 和变量污染业务语句。
-			building := db.Session(&gorm.Session{Initialized: true})
-			building.Statement.SQL.Reset()
-			building.Statement.Vars = nil
-			expr.Build(building.Statement)
-			if building.Error != nil {
-				return fmt.Errorf("gorm_sharding: expand routing condition err:%w", building.Error)
-			}
-			exprs[index] = clause.Expr{SQL: building.Statement.SQL.String(), Vars: building.Statement.Vars}
+		switch condition := expression.(type) {
+		case clause.Expr, clause.Eq, clause.Neq, clause.Like, clause.IN, clause.Gt, clause.Gte, clause.Lt, clause.Lte:
+			continue
 		case clause.AndConditions:
-			if err := expandRoutingWhereExprs(db, expr.Exprs); err != nil {
+			if err := expandRoutingWhereExprs(db, condition.Exprs); err != nil {
 				return err
 			}
+			continue
 		case clause.OrConditions:
-			if err := expandRoutingWhereExprs(db, expr.Exprs); err != nil {
+			if err := expandRoutingWhereExprs(db, condition.Exprs); err != nil {
 				return err
 			}
-		case clause.NotConditions:
-			if err := expandRoutingWhereExprs(db, expr.Exprs); err != nil {
-				return err
-			}
+			continue
 		}
+		// 命名参数、WHERE、自定义构建器及 NOT 由 GORM 构建，保留其原生 NegationBuild 语义。
+		building := db.Session(&gorm.Session{Initialized: true})
+		building.Statement.SQL.Reset()
+		building.Statement.Vars = nil
+		expression.Build(building.Statement)
+		if building.Error != nil {
+			return fmt.Errorf("gorm_sharding: expand routing condition err:%w", building.Error)
+		}
+		exprs[index] = clause.Expr{SQL: building.Statement.SQL.String(), Vars: building.Statement.Vars}
 	}
 	return nil
 }
@@ -69,14 +68,18 @@ func timeRangeFromStatement(db *gorm.DB, key string) (time.Time, time.Time, bool
 
 // tablesFromExprs 从 where 表达式中提取分表路由目标，优先精确时间，其次时间范围。
 func tablesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key string) ([]string, bool, error) {
+	return tablesFromConditionExprs(exprs, cfg, key, true)
+}
+
+func tablesFromConditionExprs(exprs []clause.Expression, cfg ShardingConfig, key string, topLevel bool) ([]string, bool, error) {
 	if err := normalizeShardingExprs(exprs, cfg, key); err != nil {
 		return nil, false, err
 	}
-	if branches, hasOr := splitWhereOrBranches(exprs, true); hasOr {
+	if branches, hasOr := splitWhereOrBranches(exprs, topLevel); hasOr {
 		var tables []string
 		seen := make(map[string]bool)
 		for _, branch := range branches {
-			targets, routed, err := tablesFromExprs(branch, cfg, key)
+			targets, routed, err := tablesFromConditionExprs(branch, cfg, key, false)
 			if err != nil || !routed {
 				return nil, false, err
 			}
@@ -104,9 +107,54 @@ func tablesFromExprs(exprs []clause.Expression, cfg ShardingConfig, key string) 
 	if tables, ok, err := tablesForShardingConditions(cfg, values, hasValues, rangeBounds, hasRange, likeBounds, hasLike); ok || err != nil {
 		return tables, ok, err
 	}
+	// 同一 AND 条件中任一完整有限子条件都能安全限定候选表，其余条件仍由 SQL 过滤。
+	for _, expression := range exprs {
+		tables, routed, err := tablesFromNestedExpression(expression, cfg, key)
+		if routed || err != nil {
+			return tables, routed, err
+		}
+	}
 	// 所有分表字段条件已在预处理阶段完成校验。此处无法得出精确有限范围时，
 	// 交给调用方扫描最近周期；该降级行为由 MaxScanTables 限制并在文档中明确说明。
 	return nil, false, nil
+}
+
+func tablesFromNestedExpression(expression clause.Expression, cfg ShardingConfig, key string) ([]string, bool, error) {
+	switch condition := expression.(type) {
+	case clause.Expr:
+		if parsed, ok := parseConditionSQL(condition.SQL); ok {
+			return tablesFromVitessExpr(parsed, condition.Vars, cfg, key)
+		}
+	case clause.AndConditions:
+		return tablesFromConditionExprs(condition.Exprs, cfg, key, false)
+	case clause.OrConditions:
+		var tables []string
+		for _, branch := range condition.Exprs {
+			part, routed, err := tablesFromConditionExprs([]clause.Expression{branch}, cfg, key, false)
+			if !routed || err != nil {
+				return nil, false, err
+			}
+			tables = unionRouteTables(tables, part)
+		}
+		return tables, len(condition.Exprs) > 0, nil
+	}
+	return nil, false, nil
+}
+
+// unionRouteTables 合并完整 OR 分支的候选表，同一物理表只执行一次。
+func unionRouteTables(left, right []string) []string {
+	out := append([]string(nil), left...)
+	seen := make(map[string]bool, len(left)+len(right))
+	for _, table := range left {
+		seen[table] = true
+	}
+	for _, table := range right {
+		if !seen[table] {
+			out = append(out, table)
+			seen[table] = true
+		}
+	}
+	return out
 }
 
 // splitWhereOrBranches 按 GORM 的 OR 连接符划分 AND 分支，保留 SQL 的 AND 优先级。
@@ -771,15 +819,31 @@ func rawStatementTables(stmt sqlparser.Statement, vars []interface{}, cfg Shardi
 	if err := normalizeVitessShardingExpr(where.Expr, vars, cfg, key); err != nil {
 		return nil, false, err
 	}
-	likeBounds, hasLike, err := likeRangeBoundsFromVitessExpr(where.Expr, vars, cfg, key)
+	return tablesFromVitessExpr(where.Expr, vars, cfg, key)
+}
+
+// tablesFromVitessExpr 分别路由有限 OR 分支，避免范围与等值混合时漏掉历史表。
+func tablesFromVitessExpr(expr sqlparser.Expr, vars []interface{}, cfg ShardingConfig, key string) ([]string, bool, error) {
+	if condition, ok := expr.(*sqlparser.OrExpr); ok {
+		left, leftRouted, err := tablesFromVitessExpr(condition.Left, vars, cfg, key)
+		if err != nil {
+			return nil, false, err
+		}
+		right, rightRouted, err := tablesFromVitessExpr(condition.Right, vars, cfg, key)
+		if err != nil || !leftRouted || !rightRouted {
+			return nil, false, err
+		}
+		return unionRouteTables(left, right), true, nil
+	}
+	likeBounds, hasLike, err := likeRangeBoundsFromVitessExpr(expr, vars, cfg, key)
 	if err != nil {
 		return nil, false, err
 	}
-	values, hasValues, err := timeValuesFromVitessExpr(where.Expr, vars, cfg, key)
+	values, hasValues, err := timeValuesFromVitessExpr(expr, vars, cfg, key)
 	if err != nil {
 		return nil, false, err
 	}
-	rangeBounds, hasRange, err := timeRangeBoundsFromVitessExpr(where.Expr, vars, cfg, key)
+	rangeBounds, hasRange, err := timeRangeBoundsFromVitessExpr(expr, vars, cfg, key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -788,6 +852,13 @@ func rawStatementTables(stmt sqlparser.Statement, vars []interface{}, cfg Shardi
 	}
 	if tables, ok, err := tablesForShardingConditions(cfg, values, hasValues, rangeBounds, hasRange, likeBounds, hasLike); ok || err != nil {
 		return tables, ok, err
+	}
+	if condition, ok := expr.(*sqlparser.AndExpr); ok {
+		left, routed, err := tablesFromVitessExpr(condition.Left, vars, cfg, key)
+		if routed || err != nil {
+			return left, routed, err
+		}
+		return tablesFromVitessExpr(condition.Right, vars, cfg, key)
 	}
 	// normalizeVitessShardingExpr 已拒绝非法或无法解释的分表字段表达式。
 	// 合法但无法精确路由的条件由调用方退化为最近周期扫描。

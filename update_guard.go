@@ -93,18 +93,12 @@ func updatesShardingKey(db *gorm.DB, cfg ShardingConfig) bool {
 
 // createIncludesShardingKey 判断 Create 的实际插入列是否包含分表字段。
 func createIncludesShardingKey(db *gorm.DB, cfg ShardingConfig) bool {
-	if shardingKeyOmitted(db, db.Statement.Omits, cfg.ShardingKey) {
-		return false
+	// 使用与 INSERT 相同的字段选择规则，同时尊重字段权限、限定通配符和 Omit。
+	columns, restricted := db.Statement.SelectAndOmitColumns(true, false)
+	if included, exists := columns[cfg.ShardingKey]; exists {
+		return included
 	}
-	if len(db.Statement.Selects) == 0 {
-		return true
-	}
-	for _, field := range db.Statement.Selects {
-		if field == "*" || statementFieldMatches(db, field, cfg.ShardingKey) {
-			return true
-		}
-	}
-	return false
+	return !restricted
 }
 
 // createUpdatesShardingKey 判断 Create 的 ON CONFLICT 分支是否可能修改分表字段。

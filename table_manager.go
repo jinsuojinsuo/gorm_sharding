@@ -133,9 +133,22 @@ func (m *tableManager) ensure(db *gorm.DB, model interface{}, cfg ShardingConfig
 		if m.exists(db, table) {
 			return nil, nil
 		}
-		// 不手写 CREATE TABLE，直接让 GORM AutoMigrate 根据 struct 和 tag 创建真实分表。
-		if err := createDB.Session(&gorm.Session{NewDB: true}).Table(table).AutoMigrate(model); err != nil {
-			return nil, err
+		creating := createDB.Session(&gorm.Session{NewDB: true}).Table(table)
+		// NewDB 会重置设置，必须在独立 Statement 建好后恢复当次表选项。
+		if options, ok := db.Get("gorm:table_options"); ok {
+			creating = creating.Set("gorm:table_options", options)
+		}
+		// 已确认分表缺失时直接创建本模型，避免 AutoMigrate 把关联依赖也按同一物理表名解析。
+		if err := creating.Migrator().CreateTable(model); err != nil {
+			var mysqlErr *mysqlDriver.MySQLError
+			if !errors.As(err, &mysqlErr) || mysqlErr.Number != 1050 {
+				return nil, err
+			}
+			// 其他进程可能抢先建表；只有再次确认目标表存在，才允许重试原 INSERT。
+			exists, checkErr := queryTableExists(createDB, table)
+			if checkErr != nil || !exists {
+				return nil, err
+			}
 		}
 		m.seen.Store(table, struct{}{})
 		m.clearTableListCache(cfg)
@@ -167,7 +180,12 @@ func (m *tableManager) cleanupExpiredTables(db *gorm.DB, cfg ShardingConfig, now
 
 	cutoff := cfg.shardTime(now)
 	for i := 1; i < cfg.MaxRetainTables; i++ {
-		cutoff = cfg.Strategy.Prev(cutoff)
+		previous := cfg.Strategy.Prev(cutoff)
+		if !previous.Before(cutoff) {
+			// 清理会执行 DROP TABLE，必须在读取和删除候选表前拒绝不回退的策略。
+			return fmt.Errorf("gorm_sharding: strategy Prev must return an earlier time")
+		}
+		cutoff = previous
 	}
 	cutoffStart, ok := cfg.Strategy.ParseSuffix(cfg.Strategy.Suffix(cutoff), cfg.Location)
 	if !ok {
@@ -337,8 +355,10 @@ func (m *tableManager) autoMigrate(db *gorm.DB, model interface{}, cfg ShardingC
 		return err
 	}
 	for _, table := range tables {
-		// 历史分表逐张迁移，保证新增字段同步到已经存在的真实表。
-		if err := db.Session(&gorm.Session{NewDB: true}).Table(table).AutoMigrate(model); err != nil {
+		// 仅迁移当前模型的列和索引；关联表及外键迁移需要业务独立管理。
+		migrationDB := db.Session(&gorm.Session{NewDB: true})
+		migrationDB.IgnoreRelationshipsWhenMigrating = true
+		if err := migrationDB.Table(table).AutoMigrate(model); err != nil {
 			return err
 		}
 	}

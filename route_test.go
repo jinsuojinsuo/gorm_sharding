@@ -276,7 +276,7 @@ func TestRawRouteIntersectsLikeAndRange(t *testing.T) {
 	}
 }
 
-func TestRouteFallsBackForMixedOrTimeConditions(t *testing.T) {
+func TestRouteCombinesMixedOrTimeConditions(t *testing.T) {
 	cfg := ShardingConfig{
 		Strategy:      DayStrategy,
 		Location:      time.Local,
@@ -293,12 +293,12 @@ func TestRouteFallsBackForMixedOrTimeConditions(t *testing.T) {
 		},
 	}
 
-	_, routed, err := tablesFromExprs([]clause.Expression{expr}, cfg, "created_at")
+	tables, routed, err := tablesFromExprs([]clause.Expression{expr}, cfg, "created_at")
 	if err != nil {
 		t.Fatalf("tablesFromExprs() error = %v", err)
 	}
-	if routed {
-		t.Fatal("tablesFromExprs() routed mixed OR condition, want fallback")
+	if !routed || !sameStrings(tables, []string{"user_20260801", "user_20260802"}) {
+		t.Fatalf("完整有限 OR 分支必须合并两张历史表: tables=%v routed=%v", tables, routed)
 	}
 	for _, index := range []int{1, 2} {
 		if _, ok := expr.Vars[index].(time.Time); !ok {
@@ -307,7 +307,7 @@ func TestRouteFallsBackForMixedOrTimeConditions(t *testing.T) {
 	}
 }
 
-func TestRawRouteFallsBackForMixedOrTimeConditions(t *testing.T) {
+func TestRawRouteCombinesMixedOrTimeConditions(t *testing.T) {
 	cfg := ShardingConfig{
 		Strategy:      DayStrategy,
 		Location:      time.Local,
@@ -327,12 +327,12 @@ func TestRawRouteFallsBackForMixedOrTimeConditions(t *testing.T) {
 		"2026/08/03",
 	}
 
-	_, routed, err := rawStatementTables(stmt, vars, cfg, "created_at")
+	tables, routed, err := rawStatementTables(stmt, vars, cfg, "created_at")
 	if err != nil {
 		t.Fatalf("rawStatementTables() error = %v", err)
 	}
-	if routed {
-		t.Fatal("rawStatementTables() routed mixed OR condition, want fallback")
+	if !routed || !sameStrings(tables, []string{"user_20260801", "user_20260802"}) {
+		t.Fatalf("Raw 完整有限 OR 分支必须合并两张历史表: tables=%v routed=%v", tables, routed)
 	}
 	for _, index := range []int{1, 2} {
 		if _, ok := vars[index].(time.Time); !ok {

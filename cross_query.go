@@ -2,6 +2,7 @@ package gorm_sharding
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -120,6 +121,10 @@ func (p *Plugin) buildCombinedQuery(db *gorm.DB, tables []string) (string, []int
 	if selectHasSubquery(original) {
 		return "", nil, fmt.Errorf("gorm_sharding: subquery across shards is not supported")
 	}
+	// JOIN 也能由 clause.From 构造，必须检查实际 AST，避免只检查 Statement.Joins 后强转 panic。
+	if _, ok := original.From[0].(*sqlparser.AliasedTableExpr); !ok {
+		return "", nil, fmt.Errorf("gorm_sharding: join query is not supported")
+	}
 
 	outer := sqlparser.CloneRefOfSelect(original)
 	innerTemplate := sqlparser.CloneRefOfSelect(original)
@@ -130,11 +135,14 @@ func (p *Plugin) buildCombinedQuery(db *gorm.DB, tables []string) (string, []int
 	innerTemplate.OrderBy = nil
 	innerTemplate.Limit = nil
 	innerTemplate.Distinct = false
+	innerTemplate.Windows = nil
+	innerTemplate.SQLCalcFoundRows = false
 
 	if limit, offset, ok := statementLimit(db); ok {
 		// 只有普通明细查询才能把分页下推到每张分表。DISTINCT、聚合、分组和
 		// HAVING 都必须先基于完整原始行集在外层计算，否则会改变单表 SQL 语义。
-		if canPushDownDetailLimit(db, outer) {
+		// 超大分页参数相加可能溢出，此时保留完整输入，由外层应用合法的原始分页。
+		if offset <= math.MaxInt-limit && canPushDownDetailLimit(db, outer) {
 			innerTemplate.OrderBy = sqlparser.CloneOrderBy(original.OrderBy)
 			innerTemplate.Limit = sqlLimit(limit + offset)
 		}
@@ -171,13 +179,25 @@ func (p *Plugin) buildCombinedQuery(db *gorm.DB, tables []string) (string, []int
 // 对普通明细的全局 Top N，下推 offset + limit 不会遗漏结果；其他查询必须由外层 MySQL
 // 在完整行集上执行 DISTINCT、聚合、GROUP BY 或 HAVING，才能保持与单表查询一致。
 func canPushDownDetailLimit(db *gorm.DB, selectStmt *sqlparser.Select) bool {
-	if db.Statement.Distinct || selectStmt.Distinct || isAggregateQuery(db) {
+	// FOUND_ROWS 必须统计完整输入，不能先按每张分表的分页上限截断。
+	if db.Statement.Distinct || selectStmt.Distinct || selectStmt.SQLCalcFoundRows || isAggregateQuery(db) {
 		return false
 	}
 	if selectStmt.GroupBy != nil && len(selectStmt.GroupBy.Exprs) > 0 {
 		return false
 	}
 	if selectStmt.Having != nil {
+		return false
+	}
+	// 窗口函数依赖完整行集，提前截断会改变 ROW_NUMBER、LAG 等计算结果。
+	hasWindow := false
+	_ = sqlparser.Walk(func(node sqlparser.SQLNode) (bool, error) {
+		if function, ok := node.(sqlparser.WindowFunc); ok && function.GetOverClause() != nil {
+			hasWindow = true
+		}
+		return !hasWindow, nil
+	}, selectStmt)
+	if hasWindow {
 		return false
 	}
 	aliases := make(map[string]bool)
@@ -215,7 +235,12 @@ func statementLimit(db *gorm.DB) (limit, offset int, ok bool) {
 	if !ok || limitClause.Limit == nil || *limitClause.Limit < 0 {
 		return 0, 0, false
 	}
-	return *limitClause.Limit, limitClause.Offset, true
+	// GORM 不输出负 OFFSET，下推时也必须按零处理，不能因此减少候选行数。
+	offset = limitClause.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	return *limitClause.Limit, offset, true
 }
 
 // isAggregateQuery 判断当前 GORM 查询是否包含需要在全部分表上计算的常用聚合函数。

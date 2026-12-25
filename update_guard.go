@@ -33,7 +33,10 @@ func updatesShardingKey(db *gorm.DB, cfg ShardingConfig) bool {
 			return true
 		}
 	}
-	if shardingKeyOmitted(db, db.Statement.Omits, cfg.ShardingKey) {
+	// 与 GORM 共用字段选择规则，限定通配符、Omit 和字段权限都按实际赋值判断。
+	columns, restricted := db.Statement.SelectAndOmitColumns(false, true)
+	selected, specified := columns[cfg.ShardingKey]
+	if specified && !selected {
 		return false
 	}
 	value := reflect.ValueOf(db.Statement.Dest)
@@ -67,12 +70,7 @@ func updatesShardingKey(db *gorm.DB, cfg ShardingConfig) bool {
 	if field != nil && !db.Statement.SkipHooks && field.AutoUpdateTime > 0 {
 		return true
 	}
-	if len(db.Statement.Selects) > 0 {
-		for _, selected := range db.Statement.Selects {
-			if selected == "*" || statementFieldMatches(db, selected, cfg.ShardingKey) {
-				return true
-			}
-		}
+	if restricted && !selected {
 		return false
 	}
 	if value.Kind() == reflect.Map && value.Type().Key().Kind() == reflect.String {
@@ -87,8 +85,9 @@ func updatesShardingKey(db *gorm.DB, cfg ShardingConfig) bool {
 	if value.Kind() != reflect.Struct || field == nil {
 		return false
 	}
+	// 结构体显式选择的字段即使为零值也会写入；map 只写入其中实际提供的键。
 	_, zero := field.ValueOf(db.Statement.Context, value)
-	return !zero
+	return selected || !zero
 }
 
 // createIncludesShardingKey 判断 Create 的实际插入列是否包含分表字段。
@@ -118,16 +117,6 @@ func createUpdatesShardingKey(db *gorm.DB, cfg ShardingConfig) bool {
 	}
 	for _, assignment := range conflict.DoUpdates {
 		if statementFieldMatches(db, assignment.Column.Name, cfg.ShardingKey) {
-			return true
-		}
-	}
-	return false
-}
-
-// shardingKeyOmitted 判断 GORM Omit 设置是否排除了分表字段。
-func shardingKeyOmitted(db *gorm.DB, omits []string, key string) bool {
-	for _, field := range omits {
-		if strings.EqualFold(field, "*") || statementFieldMatches(db, field, key) {
 			return true
 		}
 	}

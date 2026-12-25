@@ -39,7 +39,7 @@ func (p *Plugin) executeRawWriteAcrossShards(db *gorm.DB) (bool, error) {
 	execute := func(tx *gorm.DB) (int64, error) {
 		var rows int64
 		for _, table := range targets {
-			sql, err := rawWriteSQLForTable(stmt, table)
+			sql, shardVars, err := rawWriteSQLForTable(stmt, table, vars)
 			if err != nil {
 				return 0, err
 			}
@@ -49,7 +49,7 @@ func (p *Plugin) executeRawWriteAcrossShards(db *gorm.DB) (bool, error) {
 			shard.Statement.SQL.Reset()
 			shard.Statement.Vars = nil
 			shard.Statement.SQL.WriteString(sql)
-			shard.Statement.Vars = append([]interface{}(nil), vars...)
+			shard.Statement.Vars = shardVars
 			p.rawFn(shard)
 			if shard.Error != nil {
 				if p.manager.isMissingTargetTable(shard, cfg, table, shard.Error) {
@@ -202,7 +202,7 @@ func (p *Plugin) rawSubqueryHasLogicalTable(stmt sqlparser.Statement) bool {
 }
 
 // rawWriteSQLForTable 克隆 Raw 写入 AST 并把唯一逻辑表改写为指定真实分表。
-func rawWriteSQLForTable(stmt sqlparser.Statement, table string) (string, error) {
+func rawWriteSQLForTable(stmt sqlparser.Statement, table string, vars []interface{}) (string, []interface{}, error) {
 	clone := sqlparser.CloneStatement(stmt)
 	var aliased *sqlparser.AliasedTableExpr
 	switch statement := clone.(type) {
@@ -212,11 +212,16 @@ func rawWriteSQLForTable(stmt sqlparser.Statement, table string) (string, error)
 		aliased, _ = statement.TableExprs[0].(*sqlparser.AliasedTableExpr)
 	}
 	if aliased == nil {
-		return "", fmt.Errorf("gorm_sharding: raw write must target one table")
+		return "", nil, fmt.Errorf("gorm_sharding: raw write must target one table")
 	}
 	replaceRawTable(clone, aliased, table)
 	parsed := sqlparser.NewParsedQuery(clone)
-	return restorePositionalBindVars(parsed.Query, parsed.BindLocations()), nil
+	// 子查询分页等 AST 规范化可能改变占位符顺序，每张分表必须绑定对应的参数副本。
+	orderedVars, err := positionalVars(parsed, vars)
+	if err != nil {
+		return "", nil, err
+	}
+	return restorePositionalBindVars(parsed.Query, parsed.BindLocations()), orderedVars, nil
 }
 
 // replaceRawTable 同步改写主表及其限定列，保留显式别名和数据库限定名。
@@ -313,6 +318,12 @@ func (p *Plugin) rewriteRawSQL(db *gorm.DB) (string, bool, error) {
 		return "", false, nil
 	}
 	parsed := sqlparser.NewParsedQuery(stmt)
+	// LIMIT ? OFFSET ? 会被输出为 LIMIT ?, ?，绑定值也必须跟随占位符重排。
+	vars, err := positionalVars(parsed, db.Statement.Vars)
+	if err != nil {
+		return "", false, err
+	}
+	db.Statement.Vars = vars
 	return restorePositionalBindVars(parsed.Query, parsed.BindLocations()), true, nil
 }
 
